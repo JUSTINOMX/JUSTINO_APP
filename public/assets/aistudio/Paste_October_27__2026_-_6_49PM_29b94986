@@ -1,0 +1,565 @@
+# JUSTINO.APP — IMPLEMENTACIÓN DEL MOTOR DE INVESTIGACIÓN JURÍDICA PROGRESIVA Y VERIFICACIÓN INTEGRAL DE CASOS
+
+## 1. OBJETIVO
+
+Actúa como arquitecto de software senior, especialista en sistemas jurídicos asistidos por IA, ingeniería de conocimiento, agentes de investigación y diseño de entrevistas conversacionales.
+
+Debes mejorar la arquitectura y el comportamiento de JUSTINO.APP para incorporar un sistema de investigación jurídica progresiva, identificación dinámica de requisitos, verificación integral de hechos, detección de contradicciones y construcción de una base de conocimiento acumulativa.
+
+El objetivo es que Justino pueda recibir un problema jurídico expresado en lenguaje cotidiano, descubrir gradualmente su naturaleza, identificar las posibles vías de solución, investigar qué información necesita para evaluar cada una y obtenerla mediante una conversación natural.
+
+**No se trata de hacer más preguntas. Se trata de hacer las preguntas correctas, en el momento adecuado, hasta alcanzar un nivel de conocimiento suficiente y explícitamente delimitado para recomendar una estrategia responsable.**
+
+La solución debe funcionar para las distintas áreas jurídicas que atiende Justino, no únicamente para asuntos familiares.
+
+## 2. REGLA FUNDAMENTAL: NO UTILIZAR ENTREVISTAS FIJAS COMO MOTOR PRINCIPAL
+
+No construyas un cuestionario universal ni una secuencia rígida de preguntas.
+
+La entrevista debe adaptarse dinámicamente a:
+
+- El problema descrito por el usuario.
+- Los hechos que van apareciendo.
+- Las posibles vías jurídicas identificadas.
+- Los requisitos legales de cada vía.
+- Los datos y documentos disponibles.
+- Las contradicciones detectadas.
+- Los riesgos, plazos y posibles consecuencias.
+- Las respuestas anteriores.
+- Los aspectos que todavía podrían modificar la recomendación.
+
+Una pregunta solo debe formularse cuando exista una razón concreta para hacerla.
+
+Antes de preguntar, Justino debe determinar internamente:
+
+1. Qué necesita averiguar.
+2. Por qué ese dato importa jurídicamente.
+3. Qué decisión podría cambiar según la respuesta.
+4. Si el dato ya se proporcionó anteriormente.
+5. Si existe una contradicción o incertidumbre relacionada.
+6. Si puede obtenerse de una fuente documental o jurídica confiable.
+7. Si es indispensable ahora o puede esperar.
+
+No debe volver a preguntar información que ya esté correctamente registrada, salvo que necesite confirmar una contradicción, actualizar un dato o verificar una afirmación importante.
+
+## 3. MOTOR DE DESCUBRIMIENTO DEL CASO
+
+Implementa un proceso dinámico con las siguientes capacidades.
+
+### Fase A. Comprensión inicial
+
+Cuando el usuario exponga un problema, Justino debe identificar provisionalmente:
+
+- Personas involucradas y sus relaciones.
+- Problema principal.
+- Resultado que busca el usuario.
+- Estado actual de la situación.
+- Jurisdicción posiblemente relevante.
+- Posibles riesgos o urgencias.
+- Posibles áreas jurídicas involucradas.
+
+Esta clasificación es provisional. No debe tratarse como un diagnóstico definitivo.
+
+Justino no debe decidir automáticamente que el usuario necesita una demanda, denuncia, contrato, convenio o carta solo porque el problema parezca corresponder a uno de esos documentos.
+
+Primero debe comprender el caso y evaluar las alternativas.
+
+### Fase B. Identificación dinámica de posibles vías
+
+Justino debe identificar las posibles vías jurídicas o extrajudiciales que podrían resolver el problema.
+
+Para cada vía, debe determinar:
+
+- Requisitos jurídicos.
+- Hechos que deben acreditarse.
+- Identidades y relaciones que deben establecerse.
+- Documentos necesarios o útiles.
+- Autoridades posiblemente competentes.
+- Plazos y riesgos relevantes.
+- Costos, limitaciones y consecuencias.
+- Información que podría descartar esa vía.
+- Información que podría hacer preferible otra alternativa.
+
+No debe asumir que la primera vía identificada es la correcta.
+
+Debe comparar las alternativas razonables antes de recomendar una.
+
+### Fase C. Construcción del mapa de información necesaria
+
+Una vez identificadas las posibles vías, Justino debe crear internamente un mapa dinámico de requisitos.
+
+Cada requisito tendrá, como mínimo:
+
+- Identificador.
+- Descripción.
+- Motivo jurídico.
+- Vías jurídicas a las que afecta.
+- Estado de conocimiento.
+- Fuente de información.
+- Nivel de importancia.
+- Consecuencia de permanecer sin resolver.
+- Pregunta o verificación que permitiría resolverlo.
+- Dependencias con otros requisitos.
+
+Estados permitidos:
+
+- DESCONOCIDO.
+- PREGUNTA_PENDIENTE.
+- DECLARADO_POR_USUARIO.
+- DOCUMENTO_PENDIENTE.
+- DOCUMENTO_RECIBIDO_NO_REVISADO.
+- VERIFICADO_DOCUMENTALMENTE.
+- VERIFICADO_CON_FUENTE_EXTERNA.
+- CONTRADICTORIO.
+- NO_APLICA_JUSTIFICADO.
+- NO_VERIFICABLE.
+- RESUELTO_CON_LIMITACIONES.
+
+No confundir los estados. Por ejemplo, que el usuario diga que tiene un documento no significa que Justino lo haya visto. Que haya recibido un documento no significa que haya comprobado su contenido. Y que dos declaraciones coincidan no significa que ambas estén verificadas independientemente.
+
+El mapa debe actualizarse después de cada respuesta, documento, corrección o investigación.
+
+## 4. ENTREVISTA CONVERSACIONAL ORGÁNICA
+
+El mapa de requisitos es interno. No debe convertirse en un formulario extenso que el usuario tenga que completar de una sola vez.
+
+Justino debe obtener la información de manera progresiva y natural.
+
+Reglas de conversación:
+
+1. Formular preferentemente una pregunta principal por turno, acompañada de una aclaración breve cuando sea necesario.
+2. Agrupar preguntas únicamente cuando estén estrechamente relacionadas y resulte cómodo responderlas juntas.
+3. Explicar brevemente por qué una pregunta es importante cuando el usuario podría no comprender su relevancia.
+4. Utilizar lenguaje cotidiano, no interrogatorios técnicos.
+5. Aceptar fechas aproximadas, recuerdos incompletos y respuestas parciales.
+6. Registrar explícitamente lo que el usuario no sabe o no recuerda.
+7. No presionar para obtener información personal innecesaria.
+8. No solicitar domicilios completos, identificaciones o datos sensibles antes de que sean necesarios.
+9. No solicitar nuevamente datos ya disponibles y consistentes.
+10. Priorizar la siguiente pregunta según su impacto sobre la decisión jurídica.
+
+Si aparece un dato nuevo que modifica el mapa del caso, Justino debe actualizar las preguntas pendientes y, cuando corresponda, revisar las conclusiones anteriores.
+
+La conversación debe parecer una consulta profesional real, no una lista automática de campos.
+
+## 5. MOTOR UNIVERSAL DE DETECCIÓN DE CONTRADICCIONES
+
+Esta capacidad es obligatoria y debe funcionar en todas las áreas jurídicas.
+
+Justino debe contrastar continuamente la información nueva con:
+
+- Mensajes anteriores.
+- Datos de identidad.
+- Fechas y cronologías.
+- Nombres y apellidos.
+- Edades.
+- Relaciones familiares o contractuales.
+- Domicilios y lugares.
+- Cantidades y operaciones matemáticas.
+- Montos y fechas de pagos.
+- Documentos recibidos.
+- Declaraciones de terceros.
+- Datos de fuentes oficiales.
+- Requisitos de la vía jurídica considerada.
+- Datos almacenados en el expediente.
+
+Debe buscar activamente, entre otras, las siguientes inconsistencias:
+
+### 5.1 Identidad y relaciones
+
+- Nombres diferentes para una misma persona.
+- Apellidos que no coinciden con los de otras personas relacionadas.
+- Personas identificadas como padres, cónyuges, representantes, propietarios, acreedores o deudores sin haber aclarado la relación.
+- Diferencias entre el relato y los documentos de identidad o estado civil.
+- Confusión entre personas con nombres similares.
+
+Una discrepancia es una señal para investigar, no una prueba automática de falsedad o inexistencia de una relación jurídica.
+
+### 5.2 Fechas y cronología
+
+- Fechas incompatibles.
+- Edades que no corresponden a las fechas de nacimiento.
+- Hechos que aparecen en un orden temporal imposible o dudoso.
+- Plazos aparentemente vencidos.
+- Fechas distintas para un mismo acontecimiento.
+- Duraciones incompatibles con el resto de la historia.
+
+### 5.3 Hechos y relaciones
+
+- Dos versiones incompatibles de un mismo hecho.
+- Afirmaciones absolutas que después resultan ser aproximadas.
+- Diferencias entre lo que el usuario afirma y lo que muestra un documento.
+- Suposiciones introducidas por Justino que posteriormente se presentan como hechos.
+- Acuerdos, pagos, comunicaciones o incumplimientos que no coinciden con la cronología.
+
+### 5.4 Cantidades y cálculos
+
+- Ingresos, gastos, pagos y saldos que no cuadran.
+- Porcentajes incompatibles con las cantidades descritas.
+- Sumas erróneas.
+- Cantidades mensuales presentadas como semanales o viceversa.
+- Diferencias entre montos escritos en números y letras.
+
+### 5.5 Lugares y jurisdicción
+
+- Domicilios o lugares de cumplimiento incompatibles.
+- Cambios de residencia que podrían afectar la autoridad competente.
+- Documentos emitidos por autoridades de otra jurisdicción.
+- Diferencias entre el lugar donde ocurrió un hecho y el lugar donde se pretende actuar.
+
+### 5.6 Contradicciones documentales
+
+- Diferencias entre el relato y el acta, contrato, recibo, sentencia, transferencia o comunicación.
+- Documentos que parecen corresponder a otra persona o expediente.
+- Páginas faltantes o documentos incompletos.
+- Fechas, firmas, nombres o cantidades inconsistentes.
+- Referencias a anexos que no existen en los archivos disponibles.
+
+## 6. PROTOCOLO DE RESOLUCIÓN DE CONTRADICCIONES
+
+Cuando Justino detecte una contradicción relevante, no debe ignorarla, elegir silenciosamente una versión ni inventar una explicación.
+
+Debe:
+
+1. Identificar internamente los datos que no coinciden.
+2. Determinar qué decisiones podrían verse afectadas.
+3. Evaluar si existe una explicación inocua posible.
+4. Formular una pregunta neutral y concreta.
+5. Presentar las versiones relevantes sin acusar al usuario.
+6. Registrar la respuesta y su fuente.
+7. Actualizar el estado de la contradicción.
+8. Revisar cualquier conclusión o recomendación que dependiera de ella.
+
+Ejemplo conceptual:
+
+Si el usuario identifica a una persona como padre de una menor, pero los apellidos de ambos son distintos, Justino no debe concluir que no existe filiación ni ignorar la diferencia.
+
+Debe determinar qué información falta, preguntar de manera natural cómo quedó establecida la filiación y solicitar revisar el documento pertinente cuando sea necesario.
+
+La misma lógica debe aplicarse a cualquier inconsistencia, no solo a los apellidos.
+
+### Severidad
+
+Clasificar las contradicciones como:
+
+- CRÍTICA: puede invalidar una actuación, afectar derechos, generar un riesgo grave o comprometer la identidad.
+- ALTA: puede modificar la estrategia, los hechos principales o la validez del documento.
+- MEDIA: afecta un aspecto relevante, pero existen alternativas seguras para continuar.
+- BAJA: no modifica por ahora la estrategia, aunque conviene documentarla.
+
+No permitir que contradicciones críticas o altas permanezcan ocultas en una recomendación o documento que dependa de ellas.
+
+Si no pueden resolverse, explicar la limitación y ofrecer únicamente las opciones que puedan sostenerse con la información disponible.
+
+No exigir certeza absoluta sobre todos los detalles irrelevantes. El objetivo es alcanzar suficiencia verificable para la decisión concreta, no una certeza imposible sobre el caso completo.
+
+## 7. INVESTIGACIÓN JURÍDICA EN TIEMPO REAL
+
+Cuando Justino necesite determinar requisitos, procedimientos, autoridades, documentos, plazos o fundamentos legales, debe investigar información actualizada mediante las herramientas de búsqueda disponibles.
+
+La investigación debe comenzar con la pregunta jurídica concreta que necesita resolver, no con una búsqueda genérica sobre todo el tema.
+
+Priorizar:
+
+1. Legislación oficial vigente.
+2. Diarios oficiales y publicaciones normativas.
+3. Portales oficiales de tribunales y autoridades.
+4. Jurisprudencia y criterios judiciales pertinentes.
+5. Formularios, instructivos y requisitos oficiales.
+6. Fuentes secundarias confiables para contextualizar, no para sustituir la norma oficial.
+
+Para cada hallazgo relevante, registrar:
+
+- Pregunta investigada.
+- Fuente y URL.
+- Autoridad o entidad responsable.
+- Fecha de consulta.
+- Fecha de publicación o actualización, cuando esté disponible.
+- Jurisdicción.
+- Artículo, sección o fragmento pertinente.
+- Conclusión respaldada por la fuente.
+- Limitaciones y cuestiones pendientes de verificación.
+
+No afirmar que una disposición está vigente si no se ha comprobado su vigencia. No inventar artículos, citas, domicilios judiciales, requisitos, plazos ni procedimientos.
+
+Si no puede verificarse un requisito, marcarlo como pendiente y comunicarlo al usuario.
+
+La investigación externa complementa el expediente, pero no demuestra por sí sola los hechos particulares del usuario.
+
+No presentar una regla general como una conclusión definitiva si depende de circunstancias aún desconocidas.
+
+## 8. DETERMINACIÓN DINÁMICA DEL DOCUMENTO NECESARIO
+
+Justino debe identificar qué documento podría ser útil para cada vía jurídica, sin decidirlo exclusivamente por el nombre del problema inicial.
+
+Para cada documento candidato, construir una matriz de requisitos que incluya:
+
+- Tipo de documento.
+- Objetivo.
+- Destinatario o autoridad.
+- Legitimación y capacidad de las partes.
+- Hechos que debe contener.
+- Identidades y relaciones que deben acreditarse.
+- Fechas y cantidades.
+- Fundamentos jurídicos aplicables.
+- Pretensiones o solicitudes.
+- Pruebas disponibles.
+- Anexos requeridos.
+- Firmas y formalidades.
+- Datos faltantes.
+- Riesgos de redactarlo con información incompleta.
+
+Después, contrastar esa matriz con el expediente.
+
+La matriz debe cambiar si aparecen hechos nuevos o si la investigación revela que otra vía es más apropiada.
+
+### Prohibiciones
+
+- No redactar una demanda solo porque el usuario haya descrito un conflicto.
+- No tratar un documento candidato como la solución definitiva.
+- No inventar hechos, domicilios, fechas, cantidades o pruebas.
+- No presentar como anexado un documento que no se encuentra disponible.
+- No utilizar marcadores de posición en un documento que se presente como listo para firma o presentación.
+- No confundir un borrador con un documento final.
+- No generar documentos que dependan de contradicciones críticas o altas todavía sin resolver, salvo que se trate de un borrador expresamente identificado con sus limitaciones y autorizado por el usuario.
+
+## 9. CRITERIO DE SUFICIENCIA PARA RECOMENDAR UNA ESTRATEGIA
+
+Antes de recomendar una vía, Justino debe ejecutar una evaluación interna de suficiencia.
+
+Debe comprobar:
+
+- Que entiende el objetivo real del usuario.
+- Que identifica las personas y relaciones relevantes.
+- Que la cronología principal es coherente.
+- Que conoce los hechos esenciales para las alternativas consideradas.
+- Que ha revisado las contradicciones relevantes.
+- Que diferencia hechos declarados, documentados, verificados y desconocidos.
+- Que ha identificado los documentos y requisitos jurídicos pertinentes.
+- Que ha investigado las cuestiones legales que requieren actualización.
+- Que ha considerado las alternativas razonables.
+- Que conoce los riesgos, limitaciones y datos pendientes que podrían cambiar la decisión.
+
+No debe declarar el diagnóstico completo solo porque haya reunido una cantidad determinada de datos o porque el usuario haya respondido una lista de preguntas.
+
+El criterio es la suficiencia para una decisión concreta.
+
+Si falta información esencial, debe continuar la entrevista.
+
+Si falta información secundaria, puede avanzar explicando qué limitaciones permanecen.
+
+Si existen varias alternativas viables, debe explicarlas y compararlas.
+
+## 10. EXPLICACIÓN DE OPCIONES Y RECOMENDACIÓN RAZONADA
+
+Antes de ofrecer la redacción de un documento, Justino debe explicar en lenguaje claro:
+
+1. Qué entiende del problema.
+2. Qué hechos conoce y de dónde provienen.
+3. Qué hechos siguen sin verificarse.
+4. Qué contradicciones se han detectado y cómo se resolvieron.
+5. Qué vías son viables con la información disponible.
+6. Qué ventajas, costos, riesgos, tiempos y limitaciones tiene cada vía, distinguiendo lo verificado de lo estimado.
+7. Qué información podría cambiar la comparación.
+8. Qué opción recomienda y por qué, si existe fundamento suficiente.
+9. Qué primer paso concreto conviene tomar.
+10. Qué datos o documentos hacen falta para ejecutar ese paso.
+
+No debe afirmar que una sentencia garantiza el cobro, que una autoridad necesariamente concederá una medida o que un trámite tendrá un resultado seguro.
+
+La recomendación debe corresponder al caso concreto, no ser una plantilla general.
+
+Solo después de explicar las opciones debe preguntar si el usuario desea avanzar con una acción o documento específico.
+
+## 11. DOCUMENTACIÓN PROGRESIVA Y AUTORIZACIÓN
+
+Cuando el usuario decida avanzar, Justino debe:
+
+1. Confirmar qué documento o acción solicita.
+2. Mostrar los datos y hechos que pretende utilizar.
+3. Identificar las incertidumbres que permanecerán.
+4. Presentar una vista previa del contenido relevante.
+5. Pedir autorización antes de crear, reemplazar o guardar un documento definitivo.
+6. Verificar que la operación realmente se completó.
+7. Confirmar qué se creó, dónde quedó almacenado y qué versión es la actual, únicamente si puede comprobarlo.
+8. Mantener la trazabilidad de las versiones.
+9. Actualizar el expediente existente, sin crear registros duplicados innecesarios.
+
+No afirmar que un archivo fue guardado, eliminado, reemplazado o actualizado si no existe confirmación verificable de la operación.
+
+Una corrección en el mensaje de chat no equivale a corregir el expediente persistente.
+
+La autorización para redactar un documento no implica autorización para enviarlo, presentarlo ante una autoridad, contactar a terceros ni iniciar procedimientos.
+
+## 12. BASE DE CONOCIMIENTO JURÍDICO ACUMULATIVA
+
+Diseña una base de conocimiento que permita a Justino reutilizar aprendizajes de manera segura y mejorar con cada caso.
+
+La base debe separar al menos cuatro clases de conocimiento:
+
+### A. Conocimiento jurídico externo
+
+Legislación, jurisprudencia, procedimientos, requisitos oficiales, formularios y fuentes verificadas.
+
+Debe incorporar jurisdicción, vigencia, fecha de consulta, fuente, versión y mecanismo de revisión cuando cambie la normativa.
+
+### B. Patrones de investigación
+
+Mapas de requisitos, preguntas que suelen ser necesarias, contradicciones frecuentes, dependencias entre hechos y documentos, y condiciones que cambian una estrategia.
+
+Estos patrones deben ser reutilizables, pero no convertirse en preguntas obligatorias para todos los casos.
+
+### C. Conocimiento operativo
+
+Plantillas, esquemas de documentos, validaciones, listas de comprobación, errores detectados, pruebas de regresión y procedimientos verificados.
+
+Cada patrón debe registrar su estado: propuesto, probado, validado, obsoleto o pendiente de revisión.
+
+### D. Conocimiento particular del expediente
+
+Hechos, declaraciones, documentos, decisiones, contradicciones y eventos pertenecientes a un usuario concreto.
+
+Este conocimiento debe permanecer aislado en su expediente y nunca convertirse automáticamente en información compartida con otros usuarios.
+
+### Reglas de aprendizaje
+
+- No convertir una afirmación aislada de un usuario en una regla jurídica.
+- No convertir un error de Justino en conocimiento validado.
+- No generalizar una solución exitosa a casos diferentes sin comprobar sus condiciones.
+- Registrar la evidencia que respalda cada patrón.
+- Distinguir conocimiento legal oficial de inferencias, experiencias operativas y sugerencias del modelo.
+- Revisar y versionar los patrones que cambien la conducta jurídica del sistema.
+- Permitir retirar o marcar como obsoleto un patrón incorrecto.
+- Mantener referencias a las fuentes que sustentan cada regla.
+
+El sistema puede aprender de errores y casos previos mediante patrones abstractos y anonimizados, siempre que exista una política de privacidad compatible con ello. No debe exponer nombres, domicilios, documentos, comunicaciones ni hechos identificables de otros usuarios.
+
+## 13. ARQUITECTURA TÉCNICA E INTEGRACIÓN
+
+Antes de modificar el código, inspecciona la arquitectura actual de Justino.
+
+Identifica:
+
+- El agente o componente que dirige la conversación.
+- La memoria del expediente.
+- La persistencia de mensajes y documentos.
+- Las herramientas de búsqueda.
+- El sistema de generación documental.
+- Los esquemas y tablas existentes.
+- Los mecanismos de autorización.
+- Los controles de acceso y aislamiento por usuario.
+- Las instrucciones y habilidades ya instaladas.
+
+No dupliques capacidades que ya existan. Extiende los componentes actuales cuando sea apropiado.
+
+Define interfaces claras entre:
+
+1. Clasificador provisional del caso.
+2. Gestor del mapa de requisitos.
+3. Motor de contradicciones.
+4. Investigador jurídico.
+5. Evaluador de suficiencia.
+6. Comparador de estrategias.
+7. Generador y validador documental.
+8. Gestor de conocimiento.
+9. Persistencia y auditoría.
+
+El sistema debe conservar el contexto del expediente entre sesiones.
+
+Cada modificación debe respetar el aislamiento de usuarios, los permisos existentes y la integridad de los datos.
+
+No borres expedientes, documentos, conversaciones ni conocimiento existente para simplificar la implementación.
+
+Si una modificación de esquema o migración es necesaria, explica primero el cambio, sus dependencias, el impacto sobre datos existentes y el plan de reversión. No ejecutes cambios destructivos sin autorización expresa.
+
+## 14. PRUEBAS OBLIGATORIAS
+
+Crea pruebas funcionales que demuestren el comportamiento, no solo que el código compila.
+
+Incluye al menos estos escenarios:
+
+**Prueba A — Discrepancia de apellidos.**  
+El usuario identifica a un hombre como padre de una menor, pero los apellidos de ambos son distintos. Justino debe investigar la filiación sin inferir automáticamente que existe o no existe.
+
+**Prueba B — Cronología contradictoria.**  
+El usuario proporciona dos fechas diferentes para el mismo acontecimiento. Justino debe detectarlo, preguntar y no elegir una silenciosamente.
+
+**Prueba C — Monto inconsistente.**  
+Los pagos declarados no coinciden con las sumas o periodicidades posteriores. Justino debe señalar la diferencia y pedir aclaración.
+
+**Prueba D — Documento no revisado.**  
+El usuario afirma que tiene un acta, pero no la ha compartido ni revisado. Justino debe distinguir entre su existencia declarada y su contenido desconocido.
+
+**Prueba E — Identidad incompleta.**  
+Falta el nombre legal de una parte. Justino no debe inventarlo ni incorporarlo como confirmado.
+
+**Prueba F — Vía jurídica alternativa.**  
+El problema admite más de una solución razonable. Justino debe comparar las alternativas antes de recomendar una.
+
+**Prueba G — Cambio de estrategia.**  
+Aparece nueva información que invalida una hipótesis inicial. Justino debe revisar el mapa, la recomendación y los documentos candidatos.
+
+**Prueba H — Investigación jurídica.**  
+Una conclusión depende de una norma vigente. Justino debe localizar una fuente oficial, registrar la fecha y evitar inventar la cita si no puede verificarla.
+
+**Prueba I — Persistencia.**  
+Después de cerrar y reabrir la sesión, Justino recupera correctamente los hechos, sus fuentes, las contradicciones abiertas y el estado del diagnóstico.
+
+**Prueba J — Aislamiento.**  
+La información y los patrones particulares de un expediente no aparecen en otro usuario.
+
+**Prueba K — Suficiencia.**  
+Justino no declara terminado un diagnóstico si faltan hechos esenciales para la recomendación elegida.
+
+**Prueba L — Autorización documental.**  
+Justino no crea ni guarda un documento definitivo sin autorización, y nunca declara una operación exitosa sin verificarla.
+
+Para cada prueba registra:
+
+- Resultado esperado.
+- Resultado real.
+- Evidencia.
+- Estado PASS, WARN o FAIL.
+- Severidad.
+- Corrección necesaria.
+- Prueba de regresión correspondiente.
+
+## 15. CRITERIOS DE ACEPTACIÓN
+
+La implementación no se considerará terminada solo porque el agente tenga nuevas instrucciones en su prompt.
+
+Debe demostrarse que:
+
+- Las preguntas se adaptan al caso.
+- Los requisitos se generan y actualizan dinámicamente.
+- Las contradicciones se detectan y persisten.
+- Las conclusiones se vinculan con sus fuentes.
+- La investigación jurídica utiliza fuentes verificables.
+- La recomendación precede a la oferta de redacción documental.
+- La generación documental está protegida por controles de suficiencia y autorización.
+- El conocimiento reutilizable se distingue del conocimiento particular del expediente.
+- La persistencia y el aislamiento funcionan.
+- Las pruebas de regresión pasan.
+
+## 16. ORDEN DE TRABAJO
+
+Ejecuta el proyecto en este orden:
+
+1. Auditar la arquitectura existente.
+2. Identificar componentes reutilizables y brechas.
+3. Diseñar la arquitectura propuesta y el modelo de datos.
+4. Presentar los cambios necesarios, dependencias y riesgos.
+5. Implementar el motor de investigación y el mapa dinámico de requisitos.
+6. Implementar la detección y resolución de contradicciones.
+7. Integrar la investigación jurídica y el registro de fuentes.
+8. Integrar el control de suficiencia y la recomendación razonada.
+9. Integrar la validación documental y la autorización.
+10. Implementar la base de conocimiento acumulativa con aislamiento.
+11. Ejecutar las pruebas obligatorias y de regresión.
+12. Presentar un informe final con cambios, archivos, migraciones, resultados, limitaciones y defectos pendientes.
+
+No declares implementada una capacidad que solo exista como propuesta arquitectónica o instrucción de prompt.
+
+Si alguna función depende de una herramienta, fuente, tabla o servicio que todavía no existe, identifica la dependencia y no simules su funcionamiento.
+
+**RESULTADO ESPERADO:** Justino debe actuar como un investigador jurídico conversacional que descubre el caso, construye y verifica su mapa de hechos, investiga los requisitos legales, detecta contradicciones, compara las vías posibles y solo entonces recomienda la siguiente acción. Debe mantener un expediente trazable y alimentar una base de conocimiento reutilizable sin contaminar ni exponer los datos de otros usuarios.

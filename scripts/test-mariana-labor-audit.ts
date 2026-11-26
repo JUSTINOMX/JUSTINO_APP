@@ -110,7 +110,7 @@ async function runMarianaLaborAudit() {
   // --- TEST B: Registro de dato desconocido (Existencia de contrato formal) ---
   const contractReq = update1.updatedState.requirements_map?.find(r => r.id === 'req_labor_contract_existence');
   const contractStatusFact = update1.updatedState.facts_registry?.find(f => f.id === 'fact_labor_contract_existence');
-  const isContractUnknown = (contractReq?.status === 'DESCONOCIDO') &&
+  const isContractUnknown = (contractReq?.status === 'DESCONOCIDO') && 
                             (contractStatusFact?.verification_status === 'DESCONOCIDO') &&
                             (update1.updatedState.labor_details?.contract_status === 'DESCONOCIDO');
 

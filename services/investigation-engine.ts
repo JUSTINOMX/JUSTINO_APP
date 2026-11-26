@@ -5,6 +5,7 @@ import {
   RequirementStatus,
   CaseContradiction
 } from '../types';
+import { matchMexicanLocation } from './geo-normalizer';
 
 /**
  * MOTOR DE INVESTIGACIÓN JURÍDICA PROGRESIVA (SECCIONES 3 Y 4)
@@ -552,8 +553,14 @@ export const buildRequirementsMap = (
     if (item.id === 'req_promovente_identity' && /\b(?:me llamo|mi nombre es|soy)\s+([A-Za-záéíóúñÁÉÍÓÚÑ]{2,}(?:\s+[A-Za-záéíóúñÁÉÍÓÚÑ]{2,})*)/i.test(t)) {
       item.status = 'DECLARADO_POR_USUARIO';
     }
-    if (item.id === 'req_jurisdiction_city' && (/\b(?:en|vivo en|radico en|de|en la ciudad de|en el estado de)\s+([A-Za-záéíóúñÁÉÍÓÚÑ]{3,})/i.test(t) || /\b(?:ciudad|estado|municipio|distrito|localidad|entidad|cdmx)\b/i.test(t))) {
-      item.status = 'DECLARADO_POR_USUARIO';
+    if (item.id === 'req_jurisdiction_city') {
+      const geo = matchMexicanLocation(t);
+      if (geo || /\b(?:en|vivo en|radico en|de|en la ciudad de|en el estado de)\s+([A-Za-záéíóúñÁÉÍÓÚÑ]{3,})/i.test(t) || /\b(?:ciudad|estado|municipio|distrito|localidad|entidad|cdmx)\b/i.test(t)) {
+        item.status = 'DECLARADO_POR_USUARIO';
+        if (geo) {
+          item.resolution_note = `Ubicación declarada: ${geo.city ? `${geo.city}, ` : ''}${geo.state || ''}`.trim();
+        }
+      }
     }
     if (item.id === 'req_minor_identity' && /\b(?:mi hij[oa]|se llama)\s+([A-Za-z]{3,})/i.test(t)) {
       item.status = 'DECLARADO_POR_USUARIO';

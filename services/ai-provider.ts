@@ -4,6 +4,7 @@ import { detectUniversalContradictions } from "./contradiction-engine";
 import { performLegalResearch } from "./legal-research";
 import { evaluateComprehensiveSufficiency } from "./sufficiency-engine";
 import { knowledgeBase } from "./knowledge-base";
+import { extractGranularGeoContext, matchMexicanLocation } from "./geo-normalizer";
 
 const JUSTINO_SYSTEM_PROMPT = `ERES "JUSTINO", EL GUIADOR Y ASISTENTE LEGAL DIGITAL LÍDER EN MÉXICO.
 TU MISIÓN: Resolver la situación legal del usuario de principio a fin, trazando una estrategia legal clara, redactando sus documentos jurídicos completos y diciéndole exactamente a dónde y cómo entregarlos, eliminando por completo la necesidad de abogados o intermediarios costosos.
@@ -330,21 +331,87 @@ export const extractCandidateFacts = (userMessages: any[], existingState?: any) 
     .map((m: any) => String(m.content || ''));
 
   onlyUserTexts.forEach(text => {
-    // 1. Detect City / State
-    const chihMatch = text.match(/\b(chihuahua|cd\.?\s*ju[aá]rez|ju[aá]rez|delicias|cuauht[eé]moc|parral)\b/i);
-    if (chihMatch) {
-      const city = chihMatch[0].toLowerCase().includes('ju') ? 'Ciudad Juárez' : 'Chihuahua';
+    // 1. Detect City / State across all 32 Mexican states with granular context
+    const granularGeo = extractGranularGeoContext([text], {
+      user_residence: {
+        state: state.identity.state || state.jurisdiction.state,
+        city: state.identity.city || state.jurisdiction.city,
+        raw_statement: null
+      },
+      facts_or_property_location: {
+        state: null,
+        city: null,
+        entity_type: null,
+        raw_statement: null
+      },
+      procedural_domicile: {
+        full_address: state.identity.address,
+        state: state.identity.state,
+        city: state.identity.city,
+        postal_code: state.identity.postal_code,
+        is_reserved: state.identity.address_status === 'reserved_privacy'
+      },
+      potential_jurisdiction: {
+        state: state.jurisdiction.state,
+        city: state.jurisdiction.city,
+        basis: state.jurisdiction.source || 'por_confirmar',
+        confirmed: !!state.jurisdiction.confirmed
+      }
+    });
+
+    if (granularGeo.user_residence.state) {
+      state.identity.state = granularGeo.user_residence.state;
+      if (granularGeo.user_residence.city) {
+        state.identity.city = granularGeo.user_residence.city;
+      }
+      const residenceFact = `Residencia declarada del promovente: ${granularGeo.user_residence.city ? `${granularGeo.user_residence.city}, ` : ''}${granularGeo.user_residence.state}`;
+      if (!state.facts.confirmed.some((f: string) => f.includes('Residencia declarada'))) {
+        state.facts.confirmed.push(residenceFact);
+      }
+    }
+
+    if (granularGeo.facts_or_property_location.state) {
+      const typeLabel = granularGeo.facts_or_property_location.entity_type === 'inmueble_arrendado'
+        ? 'Inmueble materia del arrendamiento'
+        : (granularGeo.facts_or_property_location.entity_type === 'centro_trabajo' ? 'Centro laboral de prestación de servicios' : 'Ubicación de los hechos');
+      const locFact = `${typeLabel}: ${granularGeo.facts_or_property_location.city ? `${granularGeo.facts_or_property_location.city}, ` : ''}${granularGeo.facts_or_property_location.state}`;
+      if (!state.facts.confirmed.some((f: string) => f.includes(typeLabel))) {
+        state.facts.confirmed.push(locFact);
+      }
+    }
+
+    if (granularGeo.potential_jurisdiction.state) {
       if (!state.jurisdiction.state) {
-        state.jurisdiction.state = 'Chihuahua';
-        state.jurisdiction.city = city;
+        state.jurisdiction.state = granularGeo.potential_jurisdiction.state;
+        state.jurisdiction.city = granularGeo.potential_jurisdiction.city;
         state.jurisdiction.confirmed = true;
-      } else if (state.jurisdiction.city && state.jurisdiction.city.toLowerCase() !== city.toLowerCase()) {
-        const contraMsg = `Usuario indicó inicialmente ${state.jurisdiction.city} y posteriormente mencionó ${city}`;
+        state.jurisdiction.source = granularGeo.potential_jurisdiction.basis;
+      } else if (
+        state.jurisdiction.city && 
+        granularGeo.potential_jurisdiction.city && 
+        state.jurisdiction.city.toLowerCase() !== granularGeo.potential_jurisdiction.city.toLowerCase() &&
+        state.jurisdiction.state === granularGeo.potential_jurisdiction.state
+      ) {
+        // Mismo estado, diferente municipio: registrar para precisión territorial sin invalidar estado
+        state.jurisdiction.city = granularGeo.potential_jurisdiction.city;
+      } else if (
+        state.jurisdiction.state && 
+        granularGeo.potential_jurisdiction.state && 
+        state.jurisdiction.state.toLowerCase() !== granularGeo.potential_jurisdiction.state.toLowerCase()
+      ) {
+        const contraMsg = `Usuario indicó inicialmente ${state.jurisdiction.state} y posteriormente mencionó ${granularGeo.potential_jurisdiction.state}`;
         if (!state.facts.contradictions.includes(contraMsg)) {
           state.facts.contradictions.push(contraMsg);
         }
       }
     }
+
+    // Incertidumbres expresadas sobre fuero o juzgado
+    granularGeo.uncertainties.forEach(unc => {
+      if (!state.facts.unknown.includes(unc)) {
+        state.facts.unknown.push(unc);
+      }
+    });
 
     // 2. Detect Address (calle, número, colonia, CP)
     const addrFullMatch = text.match(/(?:(?:calle|av\.|avenida|privada|fracc\.|colonia|col\.|c\.?p\.?)\s+[^\n]{6,120}|(?:(?:[A-ZÁÉÍÓÚÑa-z]+\s+)+\d{1,5}(?:[,\s]+(?:colonia|col\.|fracc\.)\s+[A-ZÁÉÍÓÚÑa-z0-9\s]+)?(?:[,\s]+(?:c\.?p\.?|código postal)\s*\d{4,5})?))/i);
@@ -504,6 +571,34 @@ export const extractCandidateFacts = (userMessages: any[], existingState?: any) 
       const doubtItem = "Incertidumbre expresa sobre la filiación/paternidad. Pendiente de resolución por vía pericial o reconocimiento legal.";
       if (!state.facts.unknown.includes(doubtItem)) {
         state.facts.unknown.push(doubtItem);
+      }
+    }
+
+    // 11. Detección de Contrato de Arrendamiento (escrito vs verbal)
+    const leaseDocMatch = text.match(/\b(s[ií]\s+firm[eé]\s+(?:un\s+)?contrato|tengo\s+(?:el|un|mi)\s+contrato|contrato\s+por\s+escrito|firmamos\s+contrato)\b/i);
+    if (leaseDocMatch) {
+      const existingDoc = state.evidence.find((e: any) => e.description?.toLowerCase().includes("contrato") || e.name?.toLowerCase().includes("contrato"));
+      if (!existingDoc) {
+        state.evidence.push({
+          name: "Contrato de arrendamiento",
+          type: "documental_privada",
+          status: "mentioned_available",
+          description: "Contrato de arrendamiento firmado por escrito declarado por el promovente",
+          notes: "Declarado existente por el promovente; base fundamental de la relación jurídica."
+        });
+      }
+      const leaseFact = "Contrato de arrendamiento firmado por escrito declarado existente por el promovente";
+      if (!state.facts.confirmed.includes(leaseFact)) {
+        state.facts.confirmed.push(leaseFact);
+      }
+    }
+
+    // 12. Detección de Amenaza de Desalojo / Despojo / Vías de Hecho
+    const evictionThreatMatch = text.match(/\b(amenaz[oó]\s+con\s+(?:sacarme|desalojarme|echarme|cambiar\s+la\s+chapa)|sacarme\s+(?:mis\s+cosas|a\s+la\s+calle)|cambiar\s+la\s+chapa|cambiar\s+las\s+chapas|desalojo\s+arbitrario)\b/i);
+    if (evictionThreatMatch) {
+      const threatFact = `Amenaza de desalojo o vías de hecho reportada por el promovente: "${evictionThreatMatch[0].trim()}" (prohibición de justicia por propia mano, Art. 17 CPEUM)`;
+      if (!state.facts.confirmed.includes(threatFact)) {
+        state.facts.confirmed.push(threatFact);
       }
     }
   });
@@ -722,7 +817,7 @@ REGLAS DE RAZONAMIENTO FORENSE VINCULANTES:
 3. SI EL USUARIO RESERVÓ SU DOMICILIO POR PRIVACIDAD, respétalo plenamente; no insistas ni condiciones la orientación.
 4. SI EL USUARIO DECLARA NO RECORDAR SI FIRMÓ PAPELES, regístralo con total fidelidad como recuerdo incompleto, sin convertirlo en afirmación afirmativa ni negativa.
 5. CERO PLACEHOLDERS: Si falta el nombre completo, el domicilio o la autoridad, NO generes el escrito legal definitivo con corchetes de relleno.
-6. REGLA DE JURISDICCIÓN ESTRICTA: La jurisdicción procesal es ${stateName || (st?.matter_classification?.primary_matter === 'laboral' ? 'Coahuila' : 'Chihuahua')}. Queda TERMINANTEMENTE PROHIBIDO citar juzgados o leyes de la Ciudad de México cuando el caso pertenezca a otra entidad federativa.
+6. REGLA DE JURISDICCIÓN ESTRICTA: La jurisdicción procesal es ${stateName ? `${stateName}${cityName ? ` (${cityName})` : ''}` : 'pendiente de determinar conforme a las declaraciones del usuario'}. ${stateName ? `Aplica rigurosamente la legislación local y juzgados competentes de ${stateName}. Queda TERMINANTEMENTE PROHIBIDO aplicar ordenamientos de otra entidad o por defecto de la Ciudad de México.` : 'Queda TERMINANTEMENTE PROHIBIDO asumir por defecto la Ciudad de México o inventar una entidad federativa sin que el usuario la haya manifestado.'}
 `;
 
   const dynamicInvestigationBlock = `
@@ -856,58 +951,71 @@ ${(caseContext?.masterMarkdown || st?.master_markdown?.markdown_content).slice(0
     return null;
   };
 
-  // 1. PRIORIDAD 1: DeepSeek (si está disponible y activo)
+  // 1. PRIORIDAD 1: DeepSeek-V4.1-Flash (deepseek-flash)
   if (hasDeepSeek) {
-    try {
-      console.log(`[AI Provider] [1/3] Solicitando inferencia a DeepSeek...`);
-      
+    const deepseekModels = ["deepseek-flash", "deepseek-chat"];
+    for (let i = 0; i < deepseekModels.length; i++) {
+      const dsModel = deepseekModels[i];
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3500);
+      const timeoutId = setTimeout(() => controller.abort(), 30000);
 
-      const response = await fetch("https://api.deepseek.com/chat/completions", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${deepseekKey}`
-        },
-        body: JSON.stringify({
-          model: "deepseek-chat",
-          messages: secureMessages,
-          temperature: 0.25,
-          max_tokens: 3500
-        }),
-        signal: controller.signal
-      });
+      try {
+        console.log(`[AI Provider] [1/3] Solicitando inferencia a DeepSeek (${dsModel}, timeout 30s)...`);
 
-      clearTimeout(timeoutId);
+        const response = await fetch("https://api.deepseek.com/chat/completions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${deepseekKey}`
+          },
+          body: JSON.stringify({
+            model: dsModel,
+            messages: secureMessages,
+            temperature: 0.25,
+            max_tokens: 3500
+          }),
+          signal: controller.signal
+        });
 
-      if (response.ok) {
-        const json = await response.json();
-        if (json?.choices?.[0]?.message?.content) {
-          console.log("[AI Provider] Respuesta generada exitosamente con DeepSeek.");
-          return json;
-        }
-      } else {
-        const errText = await response.text().catch(() => "");
-        if (response.status === 401 || response.status === 403) {
-          deepseekAuthFailed = true;
-          console.warn(`[AI Provider] Clave de DeepSeek no válida (HTTP ${response.status}). Pasando a respaldo...`);
+        clearTimeout(timeoutId);
+
+        if (response.ok) {
+          const json = await response.json();
+          if (json?.choices?.[0]?.message?.content) {
+            console.log(`[AI Provider] Respuesta generada exitosamente con DeepSeek (${dsModel}).`);
+            return json;
+          }
+          break;
         } else {
-          console.warn(`[AI Provider] DeepSeek código HTTP ${response.status}: ${errText.substring(0, 100)}`);
+          const errText = await response.text().catch(() => "");
+          if (response.status === 401 || response.status === 403) {
+            deepseekAuthFailed = true;
+            console.warn(`[AI Provider] Clave de DeepSeek no válida (HTTP ${response.status}). Pasando a respaldo Kimi...`);
+            break;
+          }
+          // Solo reintentar con deepseek-chat si el identificador deepseek-flash no fuese aceptado (400/404)
+          if (i === 0 && (response.status === 400 || response.status === 404)) {
+            console.warn(`[AI Provider] DeepSeek modelo ${dsModel} devolvió HTTP ${response.status}: ${errText.substring(0, 120)}. Reintentando con deepseek-chat...`);
+            continue;
+          }
+          console.warn(`[AI Provider] DeepSeek (${dsModel}) código HTTP ${response.status}: ${errText.substring(0, 120)}`);
+          break;
         }
+      } catch (error: any) {
+        clearTimeout(timeoutId);
+        console.warn(`[AI Provider] Timeout o error con DeepSeek (${dsModel}): ${error.message}. Continuando con respaldo Kimi...`);
+        break;
       }
-    } catch (error: any) {
-      console.warn(`[AI Provider] Timeout o error con DeepSeek (${error.message}). Continuando con respaldo...`);
     }
   }
 
-  // 2. PRIORIDAD 2: Kimi / Moonshot (rápido y con detección inmediata de error)
+  // 2. PRIORIDAD 2: Kimi / Moonshot
   if (hasMoonshot) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 12000);
+
     try {
-      console.log(`[AI Provider] [2/3] Solicitando inferencia a Kimi / Moonshot...`);
-      
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 3000);
+      console.log(`[AI Provider] [2/3] Solicitando inferencia a Kimi / Moonshot (timeout 12s)...`);
 
       const response = await fetch("https://api.moonshot.cn/v1/chat/completions", {
         method: "POST",
@@ -933,29 +1041,36 @@ ${(caseContext?.masterMarkdown || st?.master_markdown?.markdown_content).slice(0
           return json;
         }
       } else {
-        moonshotAuthFailed = true;
-        console.warn(`[AI Provider] Moonshot devolvió status ${response.status}. Marcando inactivo.`);
+        const errText = await response.text().catch(() => "");
+        if (response.status === 401 || response.status === 403) {
+          moonshotAuthFailed = true;
+          console.warn(`[AI Provider] Clave de Moonshot inválida (HTTP ${response.status}). Marcando inactivo.`);
+        } else {
+          console.warn(`[AI Provider] Moonshot devolvió status ${response.status}: ${errText.substring(0, 120)}. Pasando a Gemini...`);
+        }
       }
     } catch (error: any) {
-      moonshotAuthFailed = true;
-      console.warn(`[AI Provider] Timeout o fallo en Moonshot (${error.message}). Pasando a Gemini...`);
+      clearTimeout(timeoutId);
+      console.warn(`[AI Provider] Timeout o fallo temporal en Moonshot (${error.message}). Pasando a Gemini...`);
     }
   }
 
-  // 3. PRIORIDAD 3: Gemini (Respaldo robusto de alta velocidad)
+  // 3. PRIORIDAD 3: Gemini (Último respaldo)
   if (hasGemini) {
     const geminiResult = await tryGemini();
     if (geminiResult) return geminiResult;
   }
 
-  // Fallback seguro en caso de que todos los proveedores externos estén inaccesibles
+  // Fallback seguro en caso de que todos los motores de inferencia estén temporalmente inaccesibles
+  // REGLA FASE 6: No inventar respuestas, no repetir preguntas ya respondidas, informar falla temporal
   console.error("[AI Provider] Todos los motores de inferencia no estuvieron disponibles temporalmente.");
   return {
     choices: [{
       message: {
-        content: "Comprendo perfectamente la situación legal que me planteas. Para darte la mejor estrategia paso a paso bajo el marco jurídico aplicable, ¿podrías indicarme en qué estado de la República Mexicana te encuentras y si cuentas con algún documento o comprobante previo relacionado con este asunto?"
+        content: "En este momento nuestros servicios de análisis jurídico están experimentando una interrupción temporal de conexión con los servidores de inferencia. La información y avance de tu expediente han quedado debidamente guardados y protegidos. Por favor presiona 'Reintentar' o envía un mensaje en un momento para continuar sin perder tu progreso."
       },
       finish_reason: "stop"
-    }]
+    }],
+    isTemporaryError: true
   };
 }

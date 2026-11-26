@@ -409,6 +409,37 @@ export const getCaseStatus = async (caseId?: string, userId?: string): Promise<{
   }
 };
 
+export const getCaseMessages = async (caseId: string): Promise<CaseMessage[]> => {
+  try {
+    const headers = await getAuthHeaders();
+    if (headers["Authorization"]) {
+      const response = await fetch(`/api/v1/cases/${caseId}/messages`, {
+        method: "GET",
+        headers
+      });
+      if (response.ok) {
+        const resData = await response.json();
+        if (Array.isArray(resData.messages)) return resData.messages;
+      }
+    }
+  } catch (backendErr) {
+    console.warn("Backend getCaseMessages notice, falling back to direct Supabase select:", backendErr);
+  }
+
+  if (!supabase) return [];
+  const { data, error } = await supabase
+    .from('case_messages')
+    .select('*')
+    .eq('case_id', caseId)
+    .order('created_at', { ascending: true });
+
+  if (error) {
+    console.warn("Supabase getCaseMessages error:", error.message);
+    return [];
+  }
+  return data || [];
+};
+
 export const addCaseMessage = async (caseId: string, userId: string, message: CaseMessage): Promise<CaseMessage> => {
   if (!supabase) throw new Error("Supabase client is not initialized");
   const { data, error } = await supabase
@@ -696,14 +727,14 @@ export const sendMessageToJustino = async (
     const nameContext = userName ? `\n\nDATOS DEL CLIENTE:\nEl usuario con quien hablas prefiere que le llames "${userName}". Dirígete a él o ella por su nombre con calidez, respeto y empatía.` : '';
     
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 25000);
+    const timeoutId = setTimeout(() => controller.abort(), 55000);
 
     const response = await fetch("/api/v1/chat", {
       method: "POST",
       headers,
       signal: controller.signal,
       body: JSON.stringify({
-        model: "deepseek-chat",
+        model: "deepseek-flash",
         userName: userName,
         caseId: caseId,
         messages: [
@@ -776,7 +807,7 @@ export const generateCaseSummary = async (messages: Message[]): Promise<CaseSumm
       method: "POST",
       headers,
       body: JSON.stringify({
-        model: "deepseek-chat",
+        model: "deepseek-flash",
         messages: [
           { 
             role: "user", 

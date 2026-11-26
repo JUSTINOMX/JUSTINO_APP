@@ -274,7 +274,7 @@ async function runMasterMemoryTestSuite() {
   // ============================================================================
   try {
     const meta = { caseId: "00000000-0000-0000-0000-000000000001", userId: testUserId, title: "Test Recuperación Sesión" };
-
+    
     // Crear caso temporal en DB
     const { data: createdCase, error: createErr } = await supabaseAdmin.from('legal_cases').insert([{
       user_id: testUserId,

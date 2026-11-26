@@ -8,7 +8,7 @@ import { CaseStructuredState, CaseContradiction } from '../types';
 /**
  * PRUEBA 4 — AUDITORÍA CONVERSACIONAL DE PRINCIPIO A FIN
  * Caso Test11: Mariana Isabel Torres Ramírez vs Comercializadora del Norte
- *
+ * 
  * Evalúa los 6 criterios conversacionales y forenses:
  * 1. No pide domicilio de forma prematura.
  * 2. No exige el nombre completo antes de orientar preliminarmente.

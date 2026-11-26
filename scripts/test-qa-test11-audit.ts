@@ -242,7 +242,7 @@ async function runTest11Audit() {
   // ============================================================================
   try {
     const testUserAId = "053921a3-dfb9-45e1-9d09-e190878c001d";
-
+    
     // Crear o recuperar un caso de prueba
     const { data: testCase, error: caseErr } = await supabaseAdmin.from('legal_cases').insert([{
       user_id: testUserAId,

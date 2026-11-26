@@ -301,11 +301,17 @@ function App() {
                     }
                 }
 
-                // 2. Cargar mensajes de conversación
-                const { data: msgs, error: msgError } = await supabase
+                // 2. Cargar mensajes de conversación aislados por case_id
+                let msgQuery = supabase
                     .from('case_messages')
                     .select('*')
-                    .eq('user_id', currentUserId)
+                    .eq('user_id', currentUserId);
+
+                if (activeCaseId) {
+                    msgQuery = msgQuery.eq('case_id', activeCaseId);
+                }
+
+                const { data: msgs, error: msgError } = await msgQuery
                     .order('created_at', { ascending: true });
                 
                 if (!isCurrent || user?.id !== currentUserId) return;

@@ -1178,7 +1178,68 @@ const chatHandler = async (req: express.Request, res: express.Response) => {
       document_state: { current_documents: [], pending_documents: [] }
     };
 
-    const updatedStructuredState = extractCandidateFacts(userMessages, existingStructuredState);
+    // 5. FASE 2: RECUPERACIÓN Y RECONCILIACIÓN DEL HISTORIAL CONVERSACIONAL (SUPABASE)
+    let effectiveConversation = [...userMessages];
+    if (currentCase?.id && supabaseAdmin) {
+      try {
+        const { data: dbMessages } = await supabaseAdmin
+          .from('case_messages')
+          .select('role, content, sources, created_at')
+          .eq('case_id', currentCase.id)
+          .order('created_at', { ascending: true })
+          .limit(60);
+
+        if (dbMessages && dbMessages.length > 0) {
+          const dbAsClientMessages = dbMessages.map((m: any) => ({
+            role: m.role === 'assistant' ? 'assistant' : 'user',
+            content: m.content
+          }));
+
+          const lastIncoming = userMessages[userMessages.length - 1];
+          const alreadyInDb = dbMessages.some((m: any) => m.role === 'user' && m.content === lastIncoming?.content);
+          if (!alreadyInDb && lastIncoming) {
+            effectiveConversation = [...dbAsClientMessages, lastIncoming];
+          } else {
+            effectiveConversation = dbAsClientMessages;
+          }
+        }
+
+        // Persistir mensaje del usuario en case_messages con guardia de idempotencia
+        const lastMsgContent = lastMsg?.content || '';
+        if (lastMsgContent) {
+          const { data: existingLast } = await supabaseAdmin
+            .from('case_messages')
+            .select('role, content')
+            .eq('case_id', currentCase.id)
+            .order('created_at', { ascending: false })
+            .limit(1);
+
+          const isDuplicate = existingLast && existingLast.length > 0 && 
+            existingLast[0].role === 'user' && 
+            existingLast[0].content === lastMsgContent;
+
+          if (!isDuplicate) {
+            const { error: insertUserErr } = await supabaseAdmin
+              .from('case_messages')
+              .insert([{
+                case_id: currentCase.id,
+                user_id: authenticatedUser.id,
+                role: 'user',
+                content: lastMsgContent,
+                created_at: new Date().toISOString()
+              }]);
+
+            if (insertUserErr) {
+              console.error("[case_messages] Error al guardar mensaje de usuario:", insertUserErr.message);
+            }
+          }
+        }
+      } catch (historyErr) {
+        console.warn("[case_messages] Advertencia al sincronizar historial:", historyErr);
+      }
+    }
+
+    const updatedStructuredState = extractCandidateFacts(effectiveConversation, existingStructuredState);
 
     const memoryMeta = {
       caseId: currentCase?.id || 'transient-case',
@@ -1190,7 +1251,7 @@ const chatHandler = async (req: express.Request, res: express.Response) => {
     // Actualización incremental controlada de la memoria viva del caso (Secciones 2, 3, 7)
     const memoryResult = evaluateIncrementalUpdate(
       updatedStructuredState,
-      userMessages,
+      effectiveConversation,
       memoryMeta
     );
 
@@ -1213,8 +1274,31 @@ const chatHandler = async (req: express.Request, res: express.Response) => {
       }
     };
 
-    const data = await generateResponse(userMessages, userName, caseContext);
+    const data = await generateResponse(effectiveConversation, userName, caseContext);
     debugLog(`AI response generated successfully for ${req.url}`);
+
+    // Persistir respuesta del asistente en case_messages (siempre que no sea fallo de IA)
+    const assistantReply = data?.choices?.[0]?.message?.content;
+    if (currentCase?.id && supabaseAdmin && assistantReply && !data?.isTemporaryError) {
+      try {
+        const { error: insertBotErr } = await supabaseAdmin
+          .from('case_messages')
+          .insert([{
+            case_id: currentCase.id,
+            user_id: authenticatedUser.id,
+            role: 'assistant',
+            content: assistantReply,
+            sources: data.groundingSources || [],
+            created_at: new Date().toISOString()
+          }]);
+
+        if (insertBotErr) {
+          console.error("[case_messages] Error al guardar respuesta del asistente:", insertBotErr.message);
+        }
+      } catch (botSaveErr) {
+        console.warn("[case_messages] Advertencia al persistir mensaje de bot:", botSaveErr);
+      }
+    }
 
     // Persistir estado estructurado actualizado y sincronizar EXPEDIENTE_MAESTRO.md en legal_cases y case_vault_documents
     if (currentCase?.id && supabaseAdmin) {
@@ -1224,7 +1308,7 @@ const chatHandler = async (req: express.Request, res: express.Response) => {
           updated_at: new Date().toISOString()
         };
 
-        if (finalStructuredState.jurisdiction?.state && (!currentCase.state_jurisdiction || currentCase.state_jurisdiction.includes('Por definir') || currentCase.state_jurisdiction.includes('Nacional'))) {
+        if (finalStructuredState.jurisdiction?.state) {
           updatePayload.state_jurisdiction = finalStructuredState.jurisdiction.state;
           if (finalStructuredState.jurisdiction.city) {
             updatePayload.city_jurisdiction = finalStructuredState.jurisdiction.city;
@@ -1883,6 +1967,60 @@ app.post("/api/v1/cases/:id/master-memory/rebuild", authMiddleware, async (req: 
       version: persistRes.version,
       reconstructed: true,
       markdown_content: reconstructedMarkdown
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// HISTORIAL DE MENSAJES PERSISTENTES: Recuperación para continuidad de sesión (FASE 2)
+app.get("/api/v1/cases/:id/messages", authMiddleware, async (req: any, res) => {
+  try {
+    const caseId = req.params.id;
+    const userId = req.user.id;
+
+    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
+    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || '';
+
+    if (!supabaseUrl || !serviceRoleKey) {
+      return res.status(500).json({ error: "Configuración de Supabase no disponible." });
+    }
+
+    const { createClient } = await import("@supabase/supabase-js");
+    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
+
+    // Validación estricta de propiedad (FASE 5): Usuario A no puede leer mensajes de Usuario B
+    const { data: legalCase, error: caseErr } = await supabaseAdmin
+      .from('legal_cases')
+      .select('id, user_id')
+      .eq('id', caseId)
+      .single();
+
+    if (caseErr || !legalCase) {
+      return res.status(404).json({ error: "Expediente no encontrado." });
+    }
+
+    if (legalCase.user_id !== userId) {
+      return res.status(403).json({
+        error: "Acceso denegado: no eres el propietario de este expediente.",
+        code: "FORBIDDEN"
+      });
+    }
+
+    const { data: messages, error: msgErr } = await supabaseAdmin
+      .from('case_messages')
+      .select('id, role, content, sources, created_at')
+      .eq('case_id', caseId)
+      .order('created_at', { ascending: true });
+
+    if (msgErr) {
+      return res.status(500).json({ error: `Error al consultar mensajes: ${msgErr.message}` });
+    }
+
+    res.json({
+      success: true,
+      case_id: caseId,
+      messages: messages || []
     });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
