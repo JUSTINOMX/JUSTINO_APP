@@ -1,5 +1,7 @@
 import { Message, CaseSummary, Attachment, GroundingSource } from "../types";
 import { supabase } from "./supabaseClient";
+import { normalizeKnownJurisdiction, validateDocumentContent } from "./document-validation";
+export { normalizeKnownJurisdiction, validateDocumentContent };
 
 // 1) Interfaces de Dominio Empresarial para Casos y Bóveda
 export interface LegalCase {
@@ -42,27 +44,56 @@ export interface CaseVaultDocument {
   created_at?: string;
 }
 
-// Helper to get auth header safely without hanging on browser locks
+// normalizeKnownJurisdiction y validateDocumentContent se importan y re-exportan desde ./document-validation
+
+export const createInitialWelcomeMessage = (
+  preferredName?: string,
+  knownJurisdiction?: { state?: string | null; city?: string | null } | null
+): Message => {
+  const displayName = preferredName ? preferredName.trim() : '';
+  const greeting = displayName ? `Hola **${displayName}**` : `Hola`;
+  const realState = normalizeKnownJurisdiction(knownJurisdiction?.state);
+  const realCity = normalizeKnownJurisdiction(knownJurisdiction?.city);
+
+  let locationPrompt =
+    'Para comenzar a orientarte, cuéntame: ¿en qué ciudad o estado te encuentras y qué situación legal vamos a revisar hoy?';
+
+  if (realState && realCity) {
+    locationPrompt = `Veo registrado tu expediente en **${realCity}, ${realState}**. Cuéntame qué situación legal vamos a revisar hoy o qué nuevos detalles deseas agregar a tu caso.`;
+  } else if (realState) {
+    locationPrompt = `Veo registrado tu expediente en el estado de **${realState}**. Cuéntame qué situación legal vamos a revisar hoy o en qué municipio te encuentras para afinar tu orientación.`;
+  } else if (realCity) {
+    locationPrompt = `Veo registrada tu ubicación en **${realCity}**. Cuéntame qué situación legal vamos a revisar hoy para orientarte conforme a tu caso.`;
+  }
+
+  return {
+    id: 'welcome',
+    text: `${greeting}, bienvenido a tu expediente en Justino. Esta es tu sala de orientación jurídica digital; tu conversación y tus documentos se guardan de forma privada en tu cuenta para dar continuidad a tu caso.\n\nTe ayudaré a entender tus opciones legales, preparar borradores y escritos formales cuando contemos con todos los hechos necesarios, e indicarte cómo y ante qué autoridad presentarlos.\n\n${locationPrompt}`,
+    sender: 'bot',
+    timestamp: new Date(),
+  };
+};
+
+// Helper to get Bearer JWT auth header safely without hanging on browser locks
 export const getAuthHeaders = async (): Promise<Record<string, string>> => {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (supabase) {
     try {
       const sessionPromise = supabase.auth.getSession();
-      const timeoutPromise = new Promise<{ data: { session: null } }>((resolve) => 
+      const timeoutPromise = new Promise<{ data: { session: null } }>((resolve) =>
         setTimeout(() => resolve({ data: { session: null } }), 1500)
       );
       const res: any = await Promise.race([sessionPromise, timeoutPromise]);
       const session = res?.data?.session;
       if (session?.access_token) {
         headers["Authorization"] = `Bearer ${session.access_token}`;
-        headers["x-user-id"] = session.user.id;
       }
     } catch (e) {
       console.warn("Could not retrieve Supabase session token:", e);
     }
   }
 
-  // Fallback to cached token in localStorage if getSession timed out or lock was congested
+  // Fallback to cached JWT token in localStorage if getSession timed out or lock was congested
   if (!headers["Authorization"] && typeof localStorage !== 'undefined') {
     const cachedToken = localStorage.getItem('justino_access_token');
     if (cachedToken) {
@@ -70,144 +101,7 @@ export const getAuthHeaders = async (): Promise<Record<string, string>> => {
     }
   }
 
-  const localUsername = typeof localStorage !== 'undefined' ? localStorage.getItem('justino_username') : null;
-  if (localUsername && !headers["x-user-id"]) {
-    headers["x-user-id"] = localUsername;
-  }
   return headers;
-};
-
-// --- VALIDACIÓN DOCUMENTAL ANTI-PLACEHOLDERS, JURISDICCIÓN E IDENTIDAD (FASE 4 & FASE 8) ---
-export const validateDocumentContent = (
-  content: string, 
-  title?: string,
-  caseContext?: {
-    expectedJurisdiction?: { state?: string | null; city?: string | null };
-    expectedIdentity?: { full_name?: string | null };
-    structuredState?: any;
-  }
-): { isValid: boolean; missingFields: string[]; reason?: string } => {
-  const missingFields: string[] = [];
-
-  if (!content || content.trim().length < 120) {
-    return {
-      isValid: false,
-      missingFields: ["Extensión insuficiente para un escrito formal"],
-      reason: "El escrito es demasiado breve para cumplir con la estructura forense legal requerida."
-    };
-  }
-
-  // 1. Detectar corchetes de relleno [ ... ]
-  const bracketMatches = content.match(/\[[^\]\n]+\]/g);
-  if (bracketMatches && bracketMatches.length > 0) {
-    const offending = bracketMatches.filter(b => 
-      !b.toLowerCase().includes('documento_oficial') &&
-      !b.toLowerCase().includes('archivo') &&
-      !b.toLowerCase().includes('evidencia')
-    );
-    if (offending.length > 0) {
-      offending.forEach(b => missingFields.push(`Placeholder: ${b}`));
-    }
-  }
-
-  // 2. Detectar textos de relleno conocidos sin corchetes
-  const commonPlaceholders = [
-    { pattern: /\bTU CALLE\b/i, name: "Calle y número del promovente" },
-    { pattern: /\bTU N[UÚ]MERO\b/i, name: "Número exterior/interior" },
-    { pattern: /\bTU COLONIA\b/i, name: "Colonia del domicilio" },
-    { pattern: /\bTU C\.?P\.?\b/i, name: "Código Postal" },
-    { pattern: /\bPOR DEFINIR\b/i, name: "Dato sin definir" },
-    { pattern: /\bNOMBRE DEL DEMANDADO\b/i, name: "Nombre del demandado" },
-    { pattern: /\bDOMICILIO DEL DEMANDADO\b/i, name: "Domicilio del demandado" },
-    { pattern: /\bFECHA DE HOY\b/i, name: "Fecha de emisión" },
-    { pattern: /\bNOMBRE COMPLETO\b/i, name: "Nombre completo" }
-  ];
-
-  for (const item of commonPlaceholders) {
-    if (item.pattern.test(content) || (title && item.pattern.test(title))) {
-      missingFields.push(item.name);
-    }
-  }
-
-  // 3. FASE 7: Validación de fecha temporal (Bloquear fechas de entrenamiento como mayo de 2024)
-  const legacyDateRegex = /\b(?:23 de mayo de 2024|mayo de 2024|mayo 2024|2024\b)/i;
-  // Solo bloquear si la fecha 2024 aparece en el cierre/firma de emisión del escrito
-  const proemioClosing = content.slice(-300);
-  if (legacyDateRegex.test(proemioClosing)) {
-    missingFields.push("Fecha de emisión inválida (Se detectó año 2024 en lugar del año en curso 2026)");
-  }
-
-  // 4. FASE 4: Validación de Jurisdicción (Evitar suplantación por Ciudad de México)
-  const targetState = caseContext?.expectedJurisdiction?.state || caseContext?.structuredState?.jurisdiction?.state;
-  if (targetState && targetState.toLowerCase().includes('chihuahua')) {
-    const cdmxViolations = [
-      "ciudad de méxico",
-      "cdmx",
-      "distrito federal",
-      "tribunal superior de justicia de la ciudad de méxico",
-      "código civil para el distrito federal"
-    ];
-    const contentLower = content.toLowerCase();
-    for (const v of cdmxViolations) {
-      if (contentLower.includes(v)) {
-        missingFields.push(`Inconsistencia de Jurisdicción: El documento cita "${v}" pero la jurisdicción formal del caso es Chihuahua`);
-        break;
-      }
-    }
-  }
-
-  // 5. FASE 5: Validación de Identidad (Verificar que el promovente coincide)
-  const targetFullName = caseContext?.expectedIdentity?.full_name || caseContext?.structuredState?.identity?.full_name;
-  if (targetFullName && targetFullName.length > 3 && targetFullName !== 'Usuario') {
-    const contentLower = content.toLowerCase();
-    const nameLower = targetFullName.toLowerCase();
-    if (!contentLower.includes(nameLower)) {
-      missingFields.push(`Inconsistencia de Identidad: El documento no individualiza a la promovente titular "${targetFullName}"`);
-    }
-  }
-
-  // 6. TEST11: Validación de Hechos de Gastos (Prohibición de conversión a 100%)
-  const isExact100 = caseContext?.structuredState?.expenses?.is_exact_100_percent;
-  if (isExact100 === false) {
-    const claimsExact100Regex = /\b(?:100% de los gastos|cien por ciento de los gastos|la totalidad del 100%|el 100% de las necesidades)\b/i;
-    if (claimsExact100Regex.test(content)) {
-      missingFields.push("Inconsistencia en gastos: El escrito afirma el '100% de los gastos' cuando la promovente sólo declaró cubrir 'prácticamente todos' sin cuantificación exacta");
-    }
-  }
-
-  // 7. TEST11: Validación de Filiación e Inspección de Acta
-  const birthCertInspected = caseContext?.structuredState?.paternity_filiation?.birth_certificate_inspected;
-  if (birthCertInspected === false) {
-    const claimsPaternityEstablishedRegex = /\b(?:se acredita la filiaci[oó]n con el acta de nacimiento debidamente cotejada|con el acta de nacimiento agregada que demuestra el reconocimiento formal)\b/i;
-    if (claimsPaternityEstablishedRegex.test(content)) {
-      missingFields.push("Inconsistencia en filiación: El acta de nacimiento solo ha sido mencionada y no se encuentra cotejada ni inspeccionada físicamente");
-    }
-  }
-
-  // 8. TEST11: Proporcionalidad vs Porcentaje Fijo de Pensión
-  const fixedPercentageRegex = /\b(?:la ley (?:fija|impone|obliga a|establece) un (?:30%|40%|35%)|fijar el 30% obligatorio|fijar el 40% forzoso)\b/i;
-  if (fixedPercentageRegex.test(content)) {
-    missingFields.push("Error de fundamentación: La pensión alimenticia en México se rige por el principio de proporcionalidad, no por porcentajes fijos automáticos");
-  }
-
-  // 9. TEST11: Domicilio del Demandado Desconocido
-  const counterpartyAddressStatus = caseContext?.structuredState?.counterparty_details?.address_status;
-  if (counterpartyAddressStatus === 'unknown') {
-    const fictitiousAddrRegex = /\b(?:con domicilio en calle [^\n]+|con domicilio conocido en [^\n]+)\b/i;
-    // Si no contiene petitorio o capítulo de solicitud de oficios de búsqueda
-    const hasSearchPetition = /\b(?:oficios? de b[uú]squeda|solicito girar oficio|al instituto nacional electoral|al imss|al sat|notificaci[oó]n por edictos)\b/i.test(content);
-    if (!hasSearchPetition && fictitiousAddrRegex.test(content)) {
-      missingFields.push("Inconsistencia procesal: El domicilio del demandado es desconocido; el escrito debe solicitar formalmente oficios de localización (INE/SAT/IMSS) o emplazamiento por edictos");
-    }
-  }
-
-  return {
-    isValid: missingFields.length === 0,
-    missingFields,
-    reason: missingFields.length > 0
-      ? `El documento contiene datos pendientes o inconsistencias: ${missingFields.join(', ')}`
-      : undefined
-  };
 };
 
 // Evaluación de suficiencia previa a autorización de documentos (TEST11 Puerta de Autorización)
@@ -262,123 +156,70 @@ export const listCases = async (userId: string): Promise<LegalCase[]> => {
   return data || [];
 };
 
-// FASE 14: Creación de Nuevo Caso formal sin reabrir casos concluidos
+// FASE 14: Creación de Nuevo Caso formal exclusivamente vía backend autenticado
 export const createNewCase = async (
-  userId: string, 
-  title?: string, 
-  stateJurisdiction?: string, 
+  _userId: string,
+  title?: string,
+  stateJurisdiction?: string,
   cityJurisdiction?: string
 ): Promise<LegalCase> => {
-  // 1. Intentar endpoint backend con autenticación
-  try {
-    const headers = await getAuthHeaders();
-    if (headers["Authorization"]) {
-      const response = await fetch("/api/v1/cases/new", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          title: title || `Nuevo Expediente Legal`,
-          stateJurisdiction: stateJurisdiction || 'Nacional / México',
-          cityJurisdiction: cityJurisdiction || 'Por definir'
-        })
-      });
-      if (response.ok) {
-        const resData = await response.json();
-        if (resData.case) return resData.case;
-      }
-    }
-  } catch (backendErr) {
-    console.warn("Backend createNewCase notice, falling back to direct Supabase insert:", backendErr);
+  const headers = await getAuthHeaders();
+  if (!headers["Authorization"]) {
+    throw new Error("Tu sesión no está autenticada para crear un nuevo expediente.");
   }
 
-  // 2. Fallback directo a Supabase
-  if (!supabase) throw new Error("Supabase client is not initialized");
-  const { data, error } = await supabase
-    .from('legal_cases')
-    .insert([{
-      user_id: userId,
-      title: title || `Expediente Legal`,
-      case_type: 'general',
-      status: 'active',
-      state_jurisdiction: stateJurisdiction || 'Nacional / México',
-      city_jurisdiction: cityJurisdiction || 'Por definir',
-      updated_at: new Date().toISOString()
-    }])
-    .select()
-    .single();
+  const response = await fetch("/api/v1/cases/new", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      title: title || `Nuevo Expediente Legal`,
+      stateJurisdiction: stateJurisdiction || 'Por definir',
+      cityJurisdiction: cityJurisdiction || 'Por definir'
+    })
+  });
 
-  if (error) throw error;
-  return data;
+  const resData = await response.json().catch(() => ({}));
+  if (!response.ok || !resData?.case) {
+    const err: any = new Error(resData?.error || `No fue posible crear el expediente (${response.status}).`);
+    err.code = resData?.code;
+    err.status = response.status;
+    throw err;
+  }
+
+  return resData.case;
 };
 
 export const createCase = async (userId: string, caseData: Partial<LegalCase>): Promise<LegalCase> => {
-  if (!supabase) throw new Error("Supabase client is not initialized");
-  const { data, error } = await supabase
-    .from('legal_cases')
-    .insert([{
-      ...caseData,
-      user_id: userId,
-      status: caseData.status || 'active',
-      updated_at: new Date().toISOString()
-    }])
-    .select()
-    .single();
-
-  if (error) throw error;
-  return data;
+  return createNewCase(
+    userId,
+    caseData.title,
+    caseData.state_jurisdiction,
+    caseData.city_jurisdiction
+  );
 };
 
-// FASE 1.3: Cierre Real del Caso en Supabase
-export const closeCase = async (caseId: string, userId: string): Promise<boolean> => {
-  const now = new Date().toISOString();
-  
-  // 1. Intentar endpoint de backend autenticado
-  try {
-    const headers = await getAuthHeaders();
-    if (headers["Authorization"]) {
-      const response = await fetch("/api/v1/cases/close", {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ caseId })
-      });
-      if (response.ok) {
-        return true;
-      }
-    }
-  } catch (backendErr) {
-    console.warn("Backend closeCase notice, trying direct Supabase update:", backendErr);
+// FASE 1.3: Cierre Real y Transaccional del Caso vía backend autenticado
+export const closeCase = async (caseId: string, _userId: string): Promise<boolean> => {
+  const headers = await getAuthHeaders();
+  if (!headers["Authorization"]) {
+    throw new Error("Tu sesión no está autenticada para cerrar el expediente.");
   }
 
-  // 2. Direct Supabase update fallback
-  if (supabase) {
-    try {
-      const { error } = await supabase
-        .from('legal_cases')
-        .update({
-          status: 'closed',
-          closed_at: now,
-          updated_at: now
-        })
-        .eq('id', caseId)
-        .eq('user_id', userId);
+  const response = await fetch("/api/v1/cases/close", {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ caseId })
+  });
 
-      if (error) {
-        // Fallback si la columna closed_at no ha sido migrada aún
-        await supabase
-          .from('legal_cases')
-          .update({
-            status: 'closed',
-            updated_at: now
-          })
-          .eq('id', caseId)
-          .eq('user_id', userId);
-      }
-      return true;
-    } catch (dbErr) {
-      console.error("Error updating legal_cases status:", dbErr);
-    }
+  if (!response.ok) {
+    const resData = await response.json().catch(() => ({}));
+    const err: any = new Error(resData?.error || `No fue posible cerrar el expediente (${response.status}).`);
+    err.code = resData?.code;
+    err.status = response.status;
+    throw err;
   }
-  return false;
+
+  return true;
 };
 
 // FASE 1.2: Obtener Estado del Caso como Fuente de Verdad
@@ -459,15 +300,19 @@ export const addCaseMessage = async (caseId: string, userId: string, message: Ca
 };
 
 export const saveVaultDocument = async (caseId: string, userId: string, doc: CaseVaultDocument): Promise<CaseVaultDocument> => {
-  if (!supabase) throw new Error("Supabase client is not initialized");
-
-  // Validación anti-placeholders si es generado
   if (doc.origin === 'generated') {
-    const val = validateDocumentContent(doc.legal_content || '', doc.title);
-    if (!val.isValid) {
-      throw new Error(val.reason || "Documento rechazado por contener campos incompletos.");
-    }
+    return uploadToVault(
+      userId,
+      doc.title,
+      doc.type || 'Solicitud Legal',
+      doc.legal_content || '',
+      'generated',
+      caseId,
+      doc.physical_address
+    );
   }
+
+  if (!supabase) throw new Error("Supabase client is not initialized");
 
   const { data, error } = await supabase
     .from('case_vault_documents')
@@ -475,13 +320,16 @@ export const saveVaultDocument = async (caseId: string, userId: string, doc: Cas
       case_id: caseId,
       user_id: userId,
       title: doc.title,
-      legal_content: doc.legal_content || '',
+      legal_content: '',
       physical_address: doc.physical_address || '',
-      requirements: doc.requirements || [],
+      requirements: doc.requirements || ['origin:uploaded', 'status:current', 'version:1'],
       type: doc.type || 'application/pdf',
       url: doc.url || null,
       path: doc.path || null,
-      origin: doc.origin || 'generated'
+      origin: 'uploaded',
+      version: 1,
+      is_latest: true,
+      status: 'current'
     }])
     .select()
     .single();
@@ -490,24 +338,57 @@ export const saveVaultDocument = async (caseId: string, userId: string, doc: Cas
   return data;
 };
 
-// 3) Subida a Storage y persistencia en case_vault_documents con Versionado
+// 3) Subida a Storage y persistencia en case_vault_documents con trazabilidad y separación de orígenes
 export const uploadToVault = async (
   userId: string,
   name: string,
   type: string,
   content: string,
   origin: 'generated' | 'uploaded' = 'generated',
-  caseId?: string
+  caseId?: string,
+  location?: string
 ) => {
-  if (!supabase) throw new Error("Supabase client is not initialized");
+  const effectiveCaseId = caseId;
+  if (!effectiveCaseId) {
+    throw new Error("No se puede subir ni registrar documento a la Bóveda: caseId es obligatorio.");
+  }
 
-  // Validar contenido anti-placeholders si es generado
+  // Documentos generados por Justino pasan obligatoriamente por el backend autenticado (RLS/trigger bloquean origin != 'uploaded' desde cliente)
   if (origin === 'generated') {
     const val = validateDocumentContent(content, name);
     if (!val.isValid) {
       throw new Error(val.reason || "El documento contiene placeholders pendientes y no puede archivarse como oficial.");
     }
+
+    const headers = await getAuthHeaders();
+    if (!headers["Authorization"]) {
+      throw new Error("Sesión no autenticada para registrar documento generado.");
+    }
+
+    const res = await fetch(`/api/v1/cases/${effectiveCaseId}/documents`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        title: name,
+        content,
+        type,
+        location: location || ''
+      })
+    });
+
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok || !json?.document) {
+      const err: any = new Error(json?.error || `Error al archivar documento generado (${res.status}).`);
+      err.code = json?.code;
+      err.status = res.status;
+      throw err;
+    }
+
+    return json.document;
   }
+
+  // Archivos subidos directamente por el usuario (origin = 'uploaded')
+  if (!supabase) throw new Error("Supabase client is not initialized");
 
   const filename = `${Date.now()}_${name.replace(/\s+/g, '_')}`;
   const path = `${userId}/${filename}`;
@@ -539,20 +420,16 @@ export const uploadToVault = async (
     console.warn("Storage upload notice:", storageErr);
   }
 
-  const effectiveCaseId = caseId;
-  if (!effectiveCaseId) {
-    throw new Error("No se puede subir ni registrar documento a la Bóveda: caseId es obligatorio.");
-  }
-
-  // FASE 4.5: CONTROL DE VERSIONES DOCUMENTALES
   let nextVersion = 1;
   let previousDocId: string | null = null;
 
   try {
     const { data: existingDocs } = await supabase
       .from('case_vault_documents')
-      .select('id, title, requirements')
+      .select('id, title, version, status, requirements')
       .eq('case_id', effectiveCaseId)
+      .eq('user_id', userId)
+      .eq('origin', 'uploaded')
       .eq('title', name)
       .order('created_at', { ascending: false })
       .limit(1);
@@ -560,48 +437,31 @@ export const uploadToVault = async (
     if (existingDocs && existingDocs.length > 0) {
       const prevDoc = existingDocs[0] as any;
       previousDocId = prevDoc.id;
-      let prevVer = 1;
-      if (Array.isArray(prevDoc.requirements)) {
-        prevDoc.requirements.forEach((r: string) => {
-          if (typeof r === 'string' && r.startsWith('version:')) {
-            prevVer = Number(r.split(':')[1]) || 1;
-          }
-        });
-      }
-      nextVersion = prevVer + 1;
+      nextVersion = Number(prevDoc.version || 1) + 1;
 
-      // Marcar documento anterior como superseded
-      try {
+      if (prevDoc.status !== 'superseded') {
         await supabase
           .from('case_vault_documents')
           .update({ is_latest: false, status: 'superseded' })
-          .eq('id', previousDocId);
-      } catch (e) {
-        // Fallback updating requirements array
-        await supabase
-          .from('case_vault_documents')
-          .update({
-            requirements: [`version:${prevVer}`, `status:superseded`, `superseded_by:${nextVersion}`]
-          })
-          .eq('id', previousDocId);
+          .eq('id', previousDocId)
+          .eq('user_id', userId);
       }
     }
   } catch (verErr) {
-    console.warn("Version lookup notice:", verErr);
+    console.warn("Uploaded document version lookup notice:", verErr);
   }
 
-  // Intentar inserción con columnas de versionado completas
   const payloadFull: any = {
     case_id: effectiveCaseId,
     user_id: userId,
     title: name,
-    legal_content: origin === 'generated' ? content : '',
+    legal_content: '',
     physical_address: '',
-    requirements: [`version:${nextVersion}`, `status:current`, `origin:${origin}`],
+    requirements: [`version:${nextVersion}`, `status:current`, `origin:uploaded`],
     type,
     path: path || null,
     url: publicUrl || null,
-    origin,
+    origin: 'uploaded',
     version: nextVersion,
     is_latest: true,
     status: 'current',
@@ -614,31 +474,7 @@ export const uploadToVault = async (
     .select()
     .single();
 
-  if (dbError) {
-    // Fallback seguro en caso de que las columnas nuevas aún no existan en el esquema de Supabase
-    const payloadBase: any = {
-      case_id: effectiveCaseId,
-      user_id: userId,
-      title: name,
-      legal_content: origin === 'generated' ? content : '',
-      physical_address: '',
-      requirements: [
-        `version:${nextVersion}`,
-        `status:current`,
-        `origin:${origin}`,
-        previousDocId ? `supersedes:${previousDocId}` : null
-      ].filter(Boolean)
-    };
-    const { data: fallbackData, error: fallbackErr } = await supabase
-      .from('case_vault_documents')
-      .insert([payloadBase])
-      .select()
-      .single();
-
-    if (fallbackErr) throw fallbackErr;
-    return { ...fallbackData, version: nextVersion, is_latest: true, status: 'current', origin };
-  }
-
+  if (dbError) throw dbError;
   return data;
 };
 
@@ -715,17 +551,51 @@ ESTRUCTURA Y REGLAS OBLIGATORIAS DE INTERACCIÓN DE JUSTINO:
     - TÚ eres su guía legal completo. Tú redactas sus escritos y le das las instrucciones exactas para que el usuario o usuaria realice sus trámites directamente por su propia cuenta ("pro se") de manera segura, rápida y formal.
 `;
 
+const mapRawSourcesToGrounding = (rawSources: any): GroundingSource[] => {
+  if (!Array.isArray(rawSources)) return [];
+  return rawSources
+    .map((s: any) => {
+      if (typeof s === 'string') {
+        const trimmed = s.trim();
+        if (!trimmed) return null;
+        return { title: trimmed, uri: trimmed.startsWith('http') ? trimmed : '#' };
+      }
+      if (s && typeof s === 'object' && (s.uri || s.title)) {
+        return { title: s.title || s.uri, uri: s.uri || '#' };
+      }
+      return null;
+    })
+    .filter(Boolean) as GroundingSource[];
+};
+
 export const sendMessageToJustino = async (
-  message: string, 
+  message: string,
   history: Message[],
   attachment?: Attachment,
   userName?: string,
-  caseId?: string
-): Promise<{text: string, sources: GroundingSource[], caseStatus?: string}> => {
+  caseId?: string,
+  turnId?: string
+): Promise<{
+  text: string;
+  sources: GroundingSource[];
+  caseStatus?: string;
+  caseId?: string;
+  persisted?: boolean;
+  idempotentReplay?: boolean;
+  stateRevision?: number;
+}> => {
   try {
     const headers = await getAuthHeaders();
+    if (!headers["Authorization"]) {
+      const authErr: any = new Error("Tu sesión ha expirado o no está autenticada. Inicia sesión nuevamente para continuar.");
+      authErr.code = "UNAUTHORIZED";
+      authErr.status = 401;
+      throw authErr;
+    }
+
     const nameContext = userName ? `\n\nDATOS DEL CLIENTE:\nEl usuario con quien hablas prefiere que le llames "${userName}". Dirígete a él o ella por su nombre con calidez, respeto y empatía.` : '';
-    
+    const effectiveTurnId = turnId || (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `turn_${Date.now()}`);
+
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 55000);
 
@@ -737,17 +607,18 @@ export const sendMessageToJustino = async (
         model: "deepseek-flash",
         userName: userName,
         caseId: caseId,
+        turnId: effectiveTurnId,
         messages: [
           { role: "system", content: `${SYSTEM_INSTRUCTION}${nameContext}` },
-          ...history.filter(m => m.id !== 'welcome' && m.id !== 'error').map(m => ({
+          ...history.filter(m => m.id !== 'welcome' && m.id !== 'error' && !m.id.startsWith('error-')).map(m => ({
             role: m.sender === 'user' ? 'user' : 'assistant',
             content: m.text
           })),
-          { 
-            role: "user", 
-            content: attachment 
+          {
+            role: "user",
+            content: attachment
               ? `${message || "Analiza"}\n\n[Archivo: ${attachment.name}]${attachment.isTextExtracted ? `\nContenido: ${attachment.content}` : ""}`
-              : message 
+              : message
           }
         ],
         temperature: 0.15
@@ -758,27 +629,45 @@ export const sendMessageToJustino = async (
 
     if (!response.ok) {
       const errorText = await response.text().catch(() => "Unknown error");
-      let errorData;
+      let errorData: any;
       try {
         errorData = JSON.parse(errorText);
-      } catch (e) {
+      } catch {
         errorData = { error: errorText.substring(0, 500) };
       }
-      throw new Error(errorData.error || `Error del servidor (${response.status})`);
+      const err: any = new Error(errorData.error || `Error del servidor (${response.status})`);
+      err.code = errorData.code;
+      err.status = response.status;
+      err.retryable = errorData.retryable;
+      err.migrationRequired = errorData.migrationRequired;
+      throw err;
     }
 
     const responseText = await response.text();
-    let data;
+    let data: any;
     try {
       data = JSON.parse(responseText);
-    } catch (e) {
+    } catch {
       console.error("JSON Parse Error. Body starts with:", responseText.substring(0, 500));
-      throw new Error("Respuesta no válida del servidor. El motor de IA no devolvió un formato correcto.");
+      const parseErr: any = new Error("Respuesta no válida del servidor. El motor de IA no devolvió un formato correcto.");
+      parseErr.code = "INVALID_RESPONSE";
+      throw parseErr;
     }
-    return { 
+
+    if (data.persisted === false) {
+      const persistErr: any = new Error(data.error || "No se pudo confirmar la persistencia del turno en la base de datos. Intenta reintentar el envío.");
+      persistErr.code = data.code || "PERSISTENCE_UNCONFIRMED";
+      throw persistErr;
+    }
+
+    return {
       text: data.choices?.[0]?.message?.content || "No pude obtener una respuesta clara. ¿Podrías intentar de nuevo?",
-      sources: [],
-      caseStatus: data.caseStatus
+      sources: mapRawSourcesToGrounding(data.groundingSources),
+      caseStatus: data.caseStatus,
+      caseId: data.caseId,
+      persisted: data.persisted,
+      idempotentReplay: Boolean(data.idempotentReplay),
+      stateRevision: typeof data.stateRevision === 'number' ? data.stateRevision : undefined
     };
   } catch (error: any) {
     console.error("Justino SaaS Engine Error:", error);
@@ -803,14 +692,15 @@ export const generateCaseSummary = async (messages: Message[]): Promise<CaseSumm
       .slice(-3)
       .join('\n');
 
-    const response = await fetch("/api/v1/chat", {
+    const response = await fetch("/api/v1/cases/summary", {
       method: "POST",
       headers,
       body: JSON.stringify({
         model: "deepseek-flash",
+        mode: "summary",
         messages: [
-          { 
-            role: "user", 
+          {
+            role: "user",
             content: `Actúa como un actuario legal mexicano imparcial y riguroso.
 Tu misión es resumir este expediente legal diferenciando estrictamente entre HECHOS NARRADOS POR EL USUARIO y RECOMENDACIONES TÉCNICAS DEL ASISTENTE.
 REGLA CRÍTICA: Las opiniones, hipótesis o sugerencias del asistente legal NUNCA deben catalogarse como antecedentes o hechos del usuario.
@@ -825,7 +715,7 @@ Devuelve EXCLUSIVAMENTE JSON con esta estructura exacta:
 {
   "antecedents": ["hecho verificado narrado por el usuario 1", "hecho narrado 2"],
   "recommendedActions": ["paso legal recomendado 1", "paso legal recomendado 2"]
-}` 
+}`
           }
         ],
         response_format: { type: "json_object" },

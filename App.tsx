@@ -10,18 +10,42 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { User, AppView, Message, VaultFile, CaseStatus } from './types';
 import { supabase } from './services/supabaseClient';
 import { config } from './config';
-import { uploadToVault, closeCase, createNewCase } from './services/justino-service';
+import {
+  uploadToVault,
+  closeCase,
+  createNewCase,
+  createInitialWelcomeMessage,
+  normalizeKnownJurisdiction,
+  getAuthHeaders
+} from './services/justino-service';
 import { Logo } from './components/Logo';
 
-const createInitialWelcomeMessage = (preferredName?: string): Message => {
-  const displayName = preferredName ? preferredName.trim() : '';
-  const greeting = displayName ? `Hola **${displayName}**` : `Hola`;
-  return {
-    id: 'welcome',
-    text: `${greeting}, bienvenido a tu expediente. Soy Justino, tu guía legal digital. Te encuentras en un sitio blindado y seguro; tu información está protegida al 100% y nadie más que tú tiene acceso.\n\nMi objetivo es resolver tu situación legal de principio a fin. Yo me encargaré de explicarte tus opciones, generar cada documento que necesites y decirte exactamente dónde y cómo entregarlos para que tú mismo tomes el control de tu caso sin necesidad de intermediarios ni gastos excesivos.\n\nPara comenzar a trazar tu estrategia, cuéntame: ¿En qué ciudad te encuentras y qué situación legal vamos a solucionar hoy?`,
-    sender: 'bot',
-    timestamp: new Date(),
-  };
+const clearAllPendingTurns = () => {
+  try {
+    for (const store of [typeof sessionStorage !== 'undefined' ? sessionStorage : null, typeof localStorage !== 'undefined' ? localStorage : null]) {
+      if (!store) continue;
+      const toDelete: string[] = [];
+      for (let i = 0; i < store.length; i++) {
+        const key = store.key(i);
+        if (key && key.startsWith('justino_pending_turn_')) {
+          toDelete.push(key);
+        }
+      }
+      toDelete.forEach(k => store.removeItem(k));
+    }
+  } catch {}
+};
+
+const extractCaseJurisdiction = (c: any): { state?: string | null; city?: string | null } | null => {
+  if (!c) return null;
+  const state =
+    normalizeKnownJurisdiction(c.state_jurisdiction) ||
+    normalizeKnownJurisdiction(c.structured_state?.jurisdiction?.state);
+  const city =
+    normalizeKnownJurisdiction(c.city_jurisdiction) ||
+    normalizeKnownJurisdiction(c.structured_state?.jurisdiction?.city);
+  if (!state && !city) return null;
+  return { state, city };
 };
 
 function App() {
@@ -41,6 +65,7 @@ function App() {
   const [messages, setMessages] = useState<Message[]>([createInitialWelcomeMessage()]);
   const [vaultFiles, setVaultFiles] = useState<VaultFile[]>([]);
   const [currentCaseId, setCurrentCaseId] = useState<string | null>(null);
+  const [caseJurisdiction, setCaseJurisdiction] = useState<{ state?: string | null; city?: string | null } | null>(null);
   const [caseStatus, setCaseStatus] = useState<CaseStatus>('analyzing');
   const [isAuthInitializing, setIsAuthInitializing] = useState<boolean>(true);
 
@@ -93,7 +118,7 @@ function App() {
     }
   }, []);
 
-  // Helper to ensure user profile & case record in Supabase
+  // Helper to ensure safe non-privileged profile fields & active case record in Supabase
   const ensureUserProfileAndCase = async (userId: string, email: string, preferredName?: string) => {
     if (!supabase) return;
     try {
@@ -104,49 +129,65 @@ function App() {
         if (session?.user?.id) {
           targetUserId = session.user.id;
         } else {
-          console.warn("Skipping direct profile upsert for non-UUID temporary user:", targetUserId);
+          console.warn("Skipping direct profile check for non-UUID temporary user:", targetUserId);
           return;
         }
       }
 
-      const cleanUsername = preferredName 
+      const cleanUsername = preferredName
         ? preferredName.toLowerCase().replace(/[^a-z0-9_.-]/g, '')
         : (email ? email.split('@')[0] : 'usuario');
 
       const displayName = preferredName || email.split('@')[0];
 
-      await supabase.from('profiles').upsert({
-        id: targetUserId,
-        email: email,
-        full_name: displayName,
-        display_name: displayName,
-        username: cleanUsername,
-        has_active_access: true,
-        updated_at: new Date().toISOString()
-      }, { onConflict: 'id' });
+      // Solo lectura y actualización segura de campos de perfil no privilegiados (nunca has_active_access ni role)
+      const { data: existingProfile } = await supabase
+        .from('profiles')
+        .select('id, full_name, display_name, username')
+        .eq('id', targetUserId)
+        .maybeSingle();
 
+      if (existingProfile?.id && (!existingProfile.display_name || !existingProfile.username)) {
+        await supabase
+          .from('profiles')
+          .update({
+            full_name: existingProfile.full_name || displayName,
+            display_name: existingProfile.display_name || displayName,
+            username: existingProfile.username || cleanUsername,
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', targetUserId);
+      }
+
+      // Asegurar/recuperar expediente inicial exclusivamente a través del backend autenticado
+      const headers = await getAuthHeaders();
+      if (headers["Authorization"]) {
+        const ensureRes = await fetch('/api/v1/cases/ensure', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ preferredName: displayName })
+        });
+        if (ensureRes.ok) {
+          const ensureData = await ensureRes.json();
+          if (ensureData?.case?.id) {
+            setCurrentCaseId(ensureData.case.id);
+            setCaseJurisdiction(extractCaseJurisdiction(ensureData.case));
+            return;
+          }
+        }
+      }
+
+      // Fallback solo de lectura si el backend aún no respondió
       const { data: existingCases } = await supabase
         .from('legal_cases')
-        .select('id')
+        .select('id, state_jurisdiction, city_jurisdiction, structured_state')
         .eq('user_id', targetUserId)
+        .order('updated_at', { ascending: false })
         .limit(1);
 
       if (existingCases && existingCases.length > 0) {
         setCurrentCaseId(existingCases[0].id);
-      } else {
-        const { data: newCase } = await supabase.from('legal_cases').insert([{
-          user_id: targetUserId,
-          title: `Expediente de ${displayName || 'Principal'}`,
-          case_type: 'general',
-          status: 'active',
-          state_jurisdiction: 'Nacional / México',
-          city_jurisdiction: 'Por definir',
-          updated_at: new Date().toISOString()
-        }]).select('id').single();
-
-        if (newCase?.id) {
-          setCurrentCaseId(newCase.id);
-        }
+        setCaseJurisdiction(extractCaseJurisdiction(existingCases[0]));
       }
     } catch (err) {
       console.warn("Could not ensure profile/case in Supabase:", err);
@@ -211,16 +252,17 @@ function App() {
           if (prev && prev.id !== loggedUser.id) {
             setVaultFiles([]);
             setCurrentCaseId(null);
+            setCaseJurisdiction(null);
             setCaseStatus('analyzing');
             setMessages([createInitialWelcomeMessage(preferredName)]);
           }
           return loggedUser;
         });
 
-        // Update welcome message dynamically with real name
+        // Update welcome message dynamically with real name & known jurisdiction
         setMessages(prev => {
           if (prev.length <= 1) {
-            return [createInitialWelcomeMessage(preferredName)];
+            return [createInitialWelcomeMessage(preferredName, caseJurisdiction)];
           }
           return prev;
         });
@@ -235,19 +277,35 @@ function App() {
 
         setIsAuthInitializing(false);
 
-        // Admin detection (Hint from session storage, but backend protects data)
+        // Validación real en servidor del rol administrativo antes de entrar a admin-dashboard
         const isAdminSession = sessionStorage.getItem('justino_admin_active') === 'true';
         
-        if (isAdminSession) {
-           setView('admin-dashboard');
+        if (isAdminSession && session.access_token) {
+          try {
+            const verifyRes = await fetch('/api/v1/admin/verify', {
+              headers: { 'Authorization': `Bearer ${session.access_token}` }
+            });
+            if (verifyRes.ok) {
+              setView('admin-dashboard');
+            } else {
+              sessionStorage.removeItem('justino_admin_active');
+              if (view === 'admin-dashboard' || view === 'landing' || view === 'onboarding') {
+                setView('dashboard');
+              }
+            }
+          } catch {
+            sessionStorage.removeItem('justino_admin_active');
+          }
         } else if (view === 'landing' || view === 'onboarding') {
-           setView('dashboard');
+          setView('dashboard');
         }
       } else {
         setIsAuthInitializing(false);
 
         // ATOMIC CLEANUP only on explicit SIGNED_OUT or invalidation
         if (event === 'SIGNED_OUT') {
+          clearAllPendingTurns();
+          sessionStorage.removeItem('justino_admin_active');
           setUser(null);
           setCurrentCaseId(null);
           setCaseStatus('analyzing');
@@ -281,6 +339,7 @@ function App() {
             try {
                 // 1. Consultar legal_cases en Supabase como Fuente Única de Verdad
                 let activeCaseId = currentCaseId;
+                let resolvedJurisdiction = caseJurisdiction;
                 const { data: casesData, error: caseError } = await supabase
                     .from('legal_cases')
                     .select('*')
@@ -294,6 +353,8 @@ function App() {
                     const activeCase = casesData[0];
                     activeCaseId = activeCase.id;
                     setCurrentCaseId(activeCase.id);
+                    resolvedJurisdiction = extractCaseJurisdiction(activeCase);
+                    setCaseJurisdiction(resolvedJurisdiction);
                     if (activeCase.status === 'closed') {
                         setCaseStatus('closed');
                     } else if (activeCase.status) {
@@ -318,18 +379,26 @@ function App() {
 
                 if (msgs && !msgError) {
                     if (msgs.length === 0) {
-                        setMessages([createInitialWelcomeMessage(user.preferredName || user.username)]);
+                        setMessages([createInitialWelcomeMessage(user.preferredName || user.username, resolvedJurisdiction)]);
                     } else {
                         const formattedMessages: Message[] = msgs.map(m => ({
                             id: m.id || String(m.created_at),
+                            turnId: m.turn_id || undefined,
                             text: m.content || '',
                             sender: m.role === 'user' ? 'user' : 'bot',
-                            timestamp: new Date(m.created_at || Date.now())
+                            timestamp: new Date(m.created_at || Date.now()),
+                            sources: Array.isArray(m.sources) && m.sources.length > 0
+                              ? m.sources.map((s: any) =>
+                                  typeof s === 'string'
+                                    ? { title: s, uri: s.startsWith('http') ? s : '#' }
+                                    : { title: s?.title || s?.uri || '', uri: s?.uri || '#' }
+                                ).filter((s: any) => s.title)
+                              : undefined
                         }));
                         setMessages(formattedMessages);
                     }
                 } else if (!msgError) {
-                    setMessages([createInitialWelcomeMessage(user.preferredName || user.username)]);
+                    setMessages([createInitialWelcomeMessage(user.preferredName || user.username, resolvedJurisdiction)]);
                 }
 
                 // 3. Cargar documentos de la Bóveda filtrados estrictamente por case_id si existe expediente activo
@@ -406,6 +475,7 @@ function App() {
     const newCase = await createNewCase(user.id, `Expediente de ${user.preferredName || user.username || 'Principal'}`);
     if (newCase?.id) {
       setCurrentCaseId(newCase.id);
+      setCaseJurisdiction(null);
       setCaseStatus('analyzing');
       setMessages([createInitialWelcomeMessage(user.preferredName || user.username)]);
       setVaultFiles([]);
@@ -458,6 +528,7 @@ function App() {
 
   const handleLogout = async () => {
     try {
+      clearAllPendingTurns();
       sessionStorage.removeItem('justino_admin_active');
       sessionStorage.clear();
       
@@ -471,6 +542,7 @@ function App() {
               key.startsWith('sb-') || 
               key.includes('supabase') || 
               key.startsWith('justino_session') ||
+              key.startsWith('justino_pending_turn_') ||
               key === 'justino_local_vault' ||
               key === 'justino_summary' ||
               key === 'justino_preferred_name' ||
@@ -503,10 +575,10 @@ function App() {
 
   const handleAdminLogout = async () => {
     try {
+      clearAllPendingTurns();
       sessionStorage.removeItem('justino_admin_active');
-      sessionStorage.removeItem('hermes_admin_token');
-      sessionStorage.removeItem('hermes_operator');
       sessionStorage.clear();
+      localStorage.removeItem('justino_access_token');
       if (supabase) {
         await supabase.auth.signOut().catch(() => {});
       }
@@ -520,68 +592,13 @@ function App() {
   };
 
   const handleNewMessage = (msg: Message) => {
-    if (messages.some(m => m.id === msg.id)) {
-      return;
-    }
-
+    // La persistencia autoritativa en case_messages ocurre únicamente de forma transaccional en el backend (/api/v1/chat)
     setMessages(prev => {
       if (prev.some(m => m.id === msg.id)) {
         return prev;
       }
       return [...prev, msg];
     });
-
-    // Fire-and-forget background sync to Supabase case_messages
-    if (supabase && user?.id) {
-      (async () => {
-        try {
-          let targetCaseId = currentCaseId;
-          if (!targetCaseId) {
-            const { data: c } = await supabase
-              .from('legal_cases')
-              .select('id')
-              .eq('user_id', user.id)
-              .limit(1);
-            if (c && c.length > 0) {
-              targetCaseId = c[0].id;
-              setCurrentCaseId(targetCaseId);
-            }
-          }
-
-          if (!targetCaseId) {
-            const displayName = user.preferredName || user.username || 'Principal';
-            const { data: newC } = await supabase
-              .from('legal_cases')
-              .insert([{
-                user_id: user.id,
-                title: `Expediente de ${displayName}`,
-                case_type: 'general',
-                status: 'active',
-                state_jurisdiction: 'Nacional / México',
-                city_jurisdiction: 'Por definir'
-              }])
-              .select('id')
-              .single();
-            if (newC?.id) {
-              targetCaseId = newC.id;
-              setCurrentCaseId(targetCaseId);
-            }
-          }
-
-          if (targetCaseId) {
-            await supabase.from('case_messages').insert([{
-              case_id: targetCaseId,
-              user_id: user.id,
-              role: msg.sender === 'user' ? 'user' : 'assistant',
-              content: msg.text,
-              sources: []
-            }]);
-          }
-        } catch (syncErr) {
-          console.warn("Background case_message sync notice:", syncErr);
-        }
-      })();
-    }
   };
 
   // Limpiar residuo de caché local heredado en caso de existir
@@ -697,6 +714,7 @@ function App() {
           vaultFiles={vaultFiles}
           caseStatus={caseStatus}
           currentCaseId={currentCaseId}
+          caseJurisdiction={caseJurisdiction}
           onCloseCase={handleCaseClosed}
           onNewCase={handleCreateNewCase}
           onNewMessage={handleNewMessage}

@@ -1,16 +1,30 @@
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { User, Message, Attachment, CaseStatus } from '../types';
-import { sendMessageToJustino, validateDocumentContent } from '../services/justino-service';
-import { Send, Paperclip, Scale, ExternalLink, Globe, Loader2, ShieldCheck, AlertCircle, TrendingUp, Lock } from 'lucide-react';
+import { sendMessageToJustino, validateDocumentContent, createInitialWelcomeMessage } from '../services/justino-service';
+import { Send, Paperclip, ExternalLink, Globe, Loader2, ShieldCheck, AlertCircle, TrendingUp, Lock, RotateCcw } from 'lucide-react';
 
 interface ChatInterfaceProps {
   user: User;
   messages: Message[];
   caseStatus?: CaseStatus;
   caseId?: string;
+  caseJurisdiction?: { state?: string | null; city?: string | null } | null;
   onNewMessage: (msg: Message) => void;
   onAddFile: (name: string, type: string, content: string, origin?: 'generated' | 'uploaded') => void;
+}
+
+interface PendingTurnState {
+  turnId: string;
+  text: string;
+  attachment?: Attachment | null;
+  attachmentUploaded?: boolean;
+  userId: string;
+  caseId: string;
+  createdAt: string;
+  status: 'sending' | 'failed';
+  errorMessage?: string;
+  errorCode?: string;
 }
 
 const STRATEGIC_STEPS = [
@@ -22,11 +36,55 @@ const STRATEGIC_STEPS = [
   "Blindando tu declaración..."
 ];
 
+const getPendingTurnStorageKey = (userId: string, caseId?: string) =>
+  `justino_pending_turn_${userId}_${caseId || 'default'}`;
+
+const createFreshTurnId = () =>
+  typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `turn_${Date.now()}_${Math.random().toString(36).slice(2, 9)}`;
+
+const readStoredPendingTurn = (userId: string, caseId?: string): PendingTurnState | null => {
+  if (typeof sessionStorage === 'undefined' || !userId) return null;
+  const targetCase = caseId || 'default';
+  try {
+    const raw = sessionStorage.getItem(getPendingTurnStorageKey(userId, caseId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PendingTurnState;
+    if (!parsed?.turnId || parsed.userId !== userId || parsed.caseId !== targetCase) {
+      return null;
+    }
+    return {
+      ...parsed,
+      // Si se recargó la página mientras estaba "sending", permitir reintento inmediato
+      status: 'failed',
+      errorMessage:
+        parsed.errorMessage ||
+        'Este mensaje quedó pendiente de confirmación al recargar la sesión. Puedes reintentar enviarlo con el mismo identificador de turno.'
+    };
+  } catch {
+    return null;
+  }
+};
+
+const writeStoredPendingTurn = (pending: PendingTurnState | null, userId: string, caseId?: string) => {
+  if (typeof sessionStorage === 'undefined' || !userId) return;
+  try {
+    const key = getPendingTurnStorageKey(userId, caseId);
+    if (!pending) {
+      sessionStorage.removeItem(key);
+    } else {
+      sessionStorage.setItem(key, JSON.stringify(pending));
+    }
+  } catch {}
+};
+
 export const ChatInterface: React.FC<ChatInterfaceProps> = ({ 
   user, 
   messages, 
   caseStatus,
   caseId,
+  caseJurisdiction,
   onNewMessage, 
   onAddFile 
 }) => {
@@ -34,24 +92,42 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
   const [isSending, setIsSending] = useState(false);
   const [loadingStep, setLoadingStep] = useState(0);
   const [attachment, setAttachment] = useState<Attachment | null>(null);
+  const [pendingTurn, setPendingTurn] = useState<PendingTurnState | null>(() =>
+    readStoredPendingTurn(user.id, caseId)
+  );
   
   const isClosed = caseStatus === 'closed';
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+
   useEffect(() => {
     if (messages.length === 0) {
       const displayName = user?.preferredName || user?.username;
-      const greeting = displayName ? `Hola **${displayName}**` : `Hola`;
-      onNewMessage({
-        id: 'welcome',
-        text: `${greeting}, bienvenido a tu expediente. Soy Justino, tu guía legal digital. Te encuentras en un sitio blindado y seguro; tu información está protegida al 100% y nadie más que tú tiene acceso.\n\nMi objetivo es resolver tu situación legal de principio a fin. Yo me encargaré de explicarte tus opciones, generar cada documento que necesites y decirte exactamente dónde y cómo entregarlos para que tú mismo tomes el control de tu caso sin necesidad de intermediarios ni gastos excesivos.\n\nPara comenzar a trazar tu estrategia, cuéntame: ¿En qué ciudad te encuentras y qué situación legal vamos a solucionar hoy?`,
-        sender: 'bot',
-        timestamp: new Date(),
-      });
+      onNewMessage(createInitialWelcomeMessage(displayName, caseJurisdiction));
     }
-  }, [messages, onNewMessage, user]);
+  }, [messages, onNewMessage, user, caseJurisdiction]);
+
+  // Al cambiar de usuario o expediente, aislar el turno pendiente y reconciliar con historial de BD
+  useEffect(() => {
+    const loaded = readStoredPendingTurn(user.id, caseId);
+    if (!loaded) {
+      setPendingTurn(null);
+      return;
+    }
+
+    const alreadyPersisted = messages.some(
+      (m) => m.turnId === loaded.turnId || m.id === loaded.turnId
+    );
+    if (alreadyPersisted) {
+      writeStoredPendingTurn(null, user.id, caseId);
+      setPendingTurn(null);
+      return;
+    }
+
+    setPendingTurn(loaded);
+  }, [user.id, caseId, messages]);
 
   useEffect(() => {
     let interval: any;
@@ -86,7 +162,208 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
 
   useEffect(() => {
     if (scrollRef.current) scrollRef.current.scrollIntoView({ behavior: 'smooth' });
-  }, [messages, isSending]);
+  }, [messages, isSending, pendingTurn]);
+
+  const processGeneratedDocuments = useCallback((rawText: string): string => {
+    const docTagRegex = /\[DOCUMENTO_OFICIAL:\s*([\s\S]+?)\]/gi;
+    const docMatches = [...rawText.matchAll(docTagRegex)];
+    let finalBotText = rawText;
+
+    if (docMatches.length > 0) {
+      docMatches.forEach(match => {
+        const [fullMatch, inside] = match;
+        const parts = inside.split('|');
+        let title = "Documento Legal";
+        let content = "";
+        let location = "Juzgado de lo Familiar o Dependencia Competente de tu ciudad";
+
+        if (parts.length >= 3) {
+          title = parts[0].trim();
+          location = parts[parts.length - 1].trim();
+          content = parts.slice(1, -1).join('|').trim();
+        } else if (parts.length === 2) {
+          title = parts[0].trim();
+          content = parts[1].trim();
+        } else {
+          content = inside.trim();
+        }
+
+        content = sanitizeDocumentText(content.replace(/^\d+:\s*/gm, ''));
+        title = sanitizeDocumentText(title);
+        location = sanitizeDocumentText(location);
+
+        const validation = validateDocumentContent(content, title, {
+          expectedIdentity: { full_name: user?.preferredName || user?.username },
+          expectedJurisdiction: caseJurisdiction || undefined
+        });
+
+        if (validation.isValid) {
+          onAddFile(
+            title,
+            "Solicitud Legal",
+            `${content}\n\n---\nUBICACIÓN DE ENTREGA FÍSICA:\n${location}\n(Presentar en original y 2 copias con identificación oficial)`,
+            'generated'
+          );
+          finalBotText = finalBotText.replace(fullMatch, "");
+        } else {
+          console.warn("[GUARDRAIL DOCUMENTAL] Documento bloqueado por campos pendientes:", validation.missingFields);
+          finalBotText = finalBotText.replace(fullMatch, "").trim();
+          finalBotText += `\n\n⚠️ **Validación de documento:** Para dejar tu escrito 100% formal listo para firma sin corchetes de relleno, aún requerimos precisar: **${validation.missingFields.join(', ')}**. Por favor, indícamelos para redactar tu documento definitivo.`;
+        }
+      });
+
+      finalBotText = finalBotText.trim();
+      if (!finalBotText) {
+        finalBotText = "Tu documento oficial está listo y guardado en tu Bóveda Digital para que lo puedas revisar, descargar e imprimir cuando desees.";
+      }
+      return finalBotText;
+    }
+
+    if (rawText.includes("[DOCUMENTO_OFICIAL:")) {
+      const startIndex = rawText.indexOf("[DOCUMENTO_OFICIAL:");
+      const rawTag = rawText.substring(startIndex);
+      const inside = rawTag.replace(/^\[DOCUMENTO_OFICIAL:\s*/i, '').replace(/\]\s*$/, '').trim();
+      const parts = inside.split('|');
+      let title = "Documento Legal";
+      let content = "";
+      let location = "Juzgado de lo Familiar o Dependencia Competente de tu ciudad";
+
+      if (parts.length >= 3) {
+        title = parts[0].trim();
+        location = parts[parts.length - 1].trim();
+        content = parts.slice(1, -1).join('|').trim();
+      } else if (parts.length === 2) {
+        title = parts[0].trim();
+        content = parts[1].trim();
+      } else {
+        content = inside;
+      }
+
+      content = sanitizeDocumentText(content.replace(/^\d+:\s*/gm, ''));
+      title = sanitizeDocumentText(title);
+      location = sanitizeDocumentText(location);
+
+      const validation = validateDocumentContent(content, title, {
+        expectedIdentity: { full_name: user?.preferredName || user?.username },
+        expectedJurisdiction: caseJurisdiction || undefined
+      });
+
+      if (validation.isValid && content.length > 10) {
+        onAddFile(
+          title,
+          "Solicitud Legal",
+          `${content}\n\n---\nUBICACIÓN DE ENTREGA FÍSICA:\n${location}\n(Presentar en original y 2 copias con identificación oficial)`,
+          'generated'
+        );
+
+        finalBotText = rawText.substring(0, startIndex).trim();
+        if (!finalBotText) {
+          finalBotText = "Tu documento oficial está listo y guardado en tu Bóveda Digital para que lo puedas revisar, descargar e imprimir cuando desees.";
+        }
+      } else {
+        finalBotText = rawText.substring(0, startIndex).trim();
+        finalBotText += `\n\n⚠️ **Validación de documento:** El escrito no pudo ser emitido de forma definitiva porque faltan datos esenciales: **${validation.missingFields.join(', ')}**. Por favor proporcióname estos datos.`;
+      }
+    }
+
+    return finalBotText;
+  }, [user, caseJurisdiction, onAddFile]);
+
+  const dispatchTurn = async (turn: PendingTurnState, historySnapshot: Message[]) => {
+    setIsSending(true);
+    const activeTurn: PendingTurnState = { ...turn, status: 'sending', errorMessage: undefined, errorCode: undefined };
+    setPendingTurn(activeTurn);
+    writeStoredPendingTurn(activeTurn, user.id, caseId);
+
+    // Mostrar burbuja del usuario exactamente una vez para este turnId
+    const userBubbleExists = messages.some(
+      (m) => m.sender === 'user' && (m.id === turn.turnId || m.turnId === turn.turnId)
+    );
+    if (!userBubbleExists) {
+      onNewMessage({
+        id: turn.turnId,
+        turnId: turn.turnId,
+        text: turn.text || (turn.attachment ? `Analizando: ${turn.attachment.name}` : ""),
+        sender: 'user',
+        timestamp: new Date(),
+        attachment: turn.attachment || undefined
+      });
+    }
+
+    // Subir archivo adjunto solo una vez por turno
+    if (turn.attachment && !turn.attachmentUploaded) {
+      onAddFile(
+        turn.attachment.name,
+        turn.attachment.type,
+        turn.attachment.content,
+        'uploaded'
+      );
+      activeTurn.attachmentUploaded = true;
+      writeStoredPendingTurn(activeTurn, user.id, caseId);
+    }
+
+    try {
+      const response = await sendMessageToJustino(
+        turn.text,
+        historySnapshot,
+        turn.attachment || undefined,
+        user.preferredName || user.username,
+        caseId,
+        turn.turnId
+      );
+
+      const finalBotText = processGeneratedDocuments(response.text);
+
+      // Limpiar estado pendiente confirmado en BD
+      writeStoredPendingTurn(null, user.id, caseId);
+      setPendingTurn(null);
+
+      // Evitar duplicar la respuesta del asistente para este turnId
+      const botBubbleId = `bot_${turn.turnId}`;
+      const botExists = messages.some(
+        (m) => m.sender === 'bot' && (m.id === botBubbleId || m.turnId === turn.turnId)
+      );
+      if (!botExists) {
+        onNewMessage({
+          id: botBubbleId,
+          turnId: turn.turnId,
+          text: finalBotText,
+          sender: 'bot',
+          timestamp: new Date(),
+          sources: response.sources && response.sources.length > 0 ? response.sources : undefined
+        });
+      }
+    } catch (error: any) {
+      const errorDetails =
+        error?.message && typeof error.message === 'string'
+          ? error.message
+          : 'Tuve una interrupción de conexión o de guardado al procesar tu consulta. Usa el botón Reintentar para completar este turno.';
+      const errorCode = error?.code ? String(error.code) : undefined;
+
+      // Si hubo conflicto de contenido distinto para un mismo turnId, descartar pendiente para que el usuario envíe mensaje nuevo
+      if (errorCode === 'TURN_CONTENT_MISMATCH') {
+        writeStoredPendingTurn(null, user.id, caseId);
+        setPendingTurn(null);
+        onNewMessage({
+          id: 'error-' + Date.now(),
+          text: `⚠️ ${errorDetails}`,
+          sender: 'bot',
+          timestamp: new Date()
+        });
+      } else {
+        const failedTurn: PendingTurnState = {
+          ...activeTurn,
+          status: 'failed',
+          errorMessage: errorDetails,
+          errorCode
+        };
+        writeStoredPendingTurn(failedTurn, user.id, caseId);
+        setPendingTurn(failedTurn);
+      }
+    } finally {
+      setIsSending(false);
+    }
+  };
 
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -104,159 +381,51 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
 
     const currentInput = input;
     const currentAttachment = attachment;
-    
+    const freshTurnId = createFreshTurnId();
+
     setInput('');
     setAttachment(null);
-    setIsSending(true);
 
-    const userMsg: Message = {
-      id: crypto.randomUUID(),
-      text: currentInput || (currentAttachment ? `Analizando: ${currentAttachment.name}` : ""),
-      sender: 'user',
-      timestamp: new Date(),
-      attachment: currentAttachment || undefined
+    // Excluir cualquier turno previo fallido no persistido si el usuario envía un mensaje nuevo
+    const prevFailedTurnId = pendingTurn?.turnId;
+    const cleanHistory = messages.filter(
+      (m) =>
+        m.id !== 'welcome' &&
+        !m.id.startsWith('error-') &&
+        (!prevFailedTurnId || (m.id !== prevFailedTurnId && m.turnId !== prevFailedTurnId))
+    );
+
+    const newTurn: PendingTurnState = {
+      turnId: freshTurnId,
+      text: currentInput,
+      attachment: currentAttachment,
+      attachmentUploaded: false,
+      userId: user.id,
+      caseId: caseId || 'default',
+      createdAt: new Date().toISOString(),
+      status: 'sending'
     };
-    onNewMessage(userMsg);
 
-    // Save user attachment to Vault as evidence
-    if (currentAttachment) {
-      onAddFile(
-        currentAttachment.name,
-        currentAttachment.type,
-        currentAttachment.content,
-        'uploaded'
-      );
-    }
+    await dispatchTurn(newTurn, cleanHistory);
+  };
 
-    try {
-      const response = await sendMessageToJustino(
-        currentInput, 
-        messages, 
-        currentAttachment || undefined, 
-        user.preferredName || user.username,
-        caseId
-      );
-      
-      // Parse for generated documents wrapped in [DOCUMENTO_OFICIAL: ... ]
-      const docTagRegex = /\[DOCUMENTO_OFICIAL:\s*([\s\S]+?)\]/gi;
-      let docMatches = [...response.text.matchAll(docTagRegex)];
-      
-      let finalBotText = response.text;
-      
-      if (docMatches.length > 0) {
-        docMatches.forEach(match => {
-          const [fullMatch, inside] = match;
-          const parts = inside.split('|');
-          let title = "Documento Legal";
-          let content = "";
-          let location = "Juzgado de lo Familiar o Dependencia Competente de tu ciudad";
+  const handleRetryPendingTurn = async () => {
+    if (!pendingTurn || isSending || isClosed) return;
 
-          if (parts.length >= 3) {
-            title = parts[0].trim();
-            location = parts[parts.length - 1].trim();
-            content = parts.slice(1, -1).join('|').trim();
-          } else if (parts.length === 2) {
-            title = parts[0].trim();
-            content = parts[1].trim();
-          } else {
-            content = inside.trim();
-          }
+    const cleanHistory = messages.filter(
+      (m) =>
+        m.id !== 'welcome' &&
+        !m.id.startsWith('error-') &&
+        m.id !== pendingTurn.turnId &&
+        m.turnId !== pendingTurn.turnId
+    );
 
-          content = sanitizeDocumentText(content.replace(/^\d+:\s*/gm, ''));
-          title = sanitizeDocumentText(title);
-          location = sanitizeDocumentText(location);
+    await dispatchTurn(pendingTurn, cleanHistory);
+  };
 
-          // FASE 4, 5 & 8: VALIDACIÓN DOCUMENTAL FORENSE (ANTI-PLACEHOLDERS, JURISDICCIÓN E IDENTIDAD)
-          const validation = validateDocumentContent(content, title, {
-            expectedIdentity: { full_name: user?.preferredName || user?.username },
-            expectedJurisdiction: { state: "Chihuahua" }
-          });
-
-          if (validation.isValid) {
-            onAddFile(
-              title, 
-              "Solicitud Legal", 
-              `${content}\n\n---\nUBICACIÓN DE ENTREGA FÍSICA:\n${location}\n(Presentar en original y 2 copias con identificación oficial)`,
-              'generated'
-            );
-            finalBotText = finalBotText.replace(fullMatch, "");
-          } else {
-            // Documento rechazado por placeholders o datos pendientes: NO guardar en Bóveda
-            console.warn("[GUARDRAIL DOCUMENTAL] Documento bloqueado por campos pendientes:", validation.missingFields);
-            finalBotText = finalBotText.replace(fullMatch, "").trim();
-            finalBotText += `\n\n⚠️ **Validación de documento:** Para dejar tu escrito 100% formal listo para firma sin corchetes de relleno, aún requerimos precisar: **${validation.missingFields.join(', ')}**. Por favor, indícamelos para redactar tu documento definitivo.`;
-          }
-        });
-        
-        finalBotText = finalBotText.trim();
-        if (!finalBotText) {
-          finalBotText = "Tu documento oficial está listo y guardado en tu Bóveda Digital para que lo puedas revisar, descargar e imprimir cuando desees.";
-        }
-      } else if (response.text.includes("[DOCUMENTO_OFICIAL:")) {
-        // Fallback parser in case closing bracket ']' was omitted or cut off by the AI model
-        const startIndex = response.text.indexOf("[DOCUMENTO_OFICIAL:");
-        const rawTag = response.text.substring(startIndex);
-        const inside = rawTag.replace(/^\[DOCUMENTO_OFICIAL:\s*/i, '').replace(/\]\s*$/, '').trim();
-        const parts = inside.split('|');
-        let title = "Documento Legal";
-        let content = "";
-        let location = "Juzgado de lo Familiar o Dependencia Competente de tu ciudad";
-        
-        if (parts.length >= 3) {
-          title = parts[0].trim();
-          location = parts[parts.length - 1].trim();
-          content = parts.slice(1, -1).join('|').trim();
-        } else if (parts.length === 2) {
-          title = parts[0].trim();
-          content = parts[1].trim();
-        } else {
-          content = inside;
-        }
-
-        content = sanitizeDocumentText(content.replace(/^\d+:\s*/gm, ''));
-        title = sanitizeDocumentText(title);
-        location = sanitizeDocumentText(location);
-
-        const validation = validateDocumentContent(content, title, {
-          expectedIdentity: { full_name: user?.preferredName || user?.username },
-          expectedJurisdiction: { state: "Chihuahua" }
-        });
-
-        if (validation.isValid && content.length > 10) {
-          onAddFile(
-            title,
-            "Solicitud Legal",
-            `${content}\n\n---\nUBICACIÓN DE ENTREGA FÍSICA:\n${location}\n(Presentar en original y 2 copias con identificación oficial)`,
-            'generated'
-          );
-
-          finalBotText = response.text.substring(0, startIndex).trim();
-          if (!finalBotText) {
-            finalBotText = "Tu documento oficial está listo y guardado en tu Bóveda Digital para que lo puedas revisar, descargar e imprimir cuando desees.";
-          }
-        } else {
-          finalBotText = response.text.substring(0, startIndex).trim();
-          finalBotText += `\n\n⚠️ **Validación de documento:** El escrito no pudo ser emitido de forma definitiva porque faltan datos esenciales: **${validation.missingFields.join(', ')}**. Por favor proporcióname estos datos.`;
-        }
-      }
-
-      onNewMessage({
-        id: crypto.randomUUID(),
-        text: finalBotText,
-        sender: 'bot',
-        timestamp: new Date(),
-        sources: response.sources && response.sources.length > 0 ? response.sources : undefined
-      });
-    } catch (error: any) {
-      onNewMessage({ 
-        id: 'error-' + Date.now(), 
-        text: `Tuve una pequeña interrupción de conexión al procesar tu consulta. Por favor, reenvía tu último mensaje o indícame más detalles de tu situación para continuar con la estrategia jurídica de tu caso.`, 
-        sender: 'bot', 
-        timestamp: new Date() 
-      });
-    } finally {
-      setIsSending(false);
-    }
+  const handleDiscardPendingTurn = () => {
+    writeStoredPendingTurn(null, user.id, caseId);
+    setPendingTurn(null);
   };
 
   return (
@@ -296,6 +465,45 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
             </div>
           </div>
         ))}
+
+        {pendingTurn && pendingTurn.status === 'failed' && !isSending && (
+          <div className="flex w-full justify-start animate-fade-in-up" data-testid="pending-turn-retry-banner">
+            <div className="max-w-[85%] md:max-w-[75%] bg-amber-50 text-navy-900 rounded-3xl rounded-tl-none px-6 py-5 shadow-md border border-amber-300 space-y-3">
+              <div className="flex items-start gap-3">
+                <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="text-xs font-black uppercase tracking-wider text-amber-800">
+                    Envío pendiente de confirmación
+                  </p>
+                  <p className="text-sm text-slate-700 leading-relaxed">
+                    {pendingTurn.errorMessage || 'No fue posible confirmar el guardado de este turno.'}
+                  </p>
+                  <p className="text-xs text-slate-500 italic line-clamp-2">
+                    &ldquo;{pendingTurn.text || pendingTurn.attachment?.name}&rdquo;
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={handleRetryPendingTurn}
+                  disabled={isClosed}
+                  className="inline-flex items-center gap-2 px-4 py-2 bg-navy-900 hover:bg-emerald-600 text-white text-xs font-bold uppercase tracking-wider rounded-xl transition-all shadow-sm cursor-pointer disabled:opacity-40"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reintentar
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDiscardPendingTurn}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-slate-100 text-slate-600 border border-slate-200 text-xs font-semibold rounded-xl transition-all cursor-pointer"
+                >
+                  Descartar
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {isSending && (
            <div className="flex w-full justify-start animate-fade-in-up">
@@ -409,4 +617,5 @@ export const ChatInterface: React.FC<ChatInterfaceProps> = ({
       </div>
     </div>
   );
-}
+};
+

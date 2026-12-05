@@ -7,6 +7,7 @@ import {
   Store, Building2, HelpCircle
 } from 'lucide-react';
 import { Logo } from './Logo';
+import { supabase } from '../services/supabaseClient';
 
 interface AdminDashboardProps {
   onLogout: () => void;
@@ -98,18 +99,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
     return () => clearInterval(interval);
   }, []);
 
+  const getAdminToken = async (): Promise<string> => {
+    if (supabase) {
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        if (session?.access_token) return session.access_token;
+      } catch {}
+    }
+    return localStorage.getItem('justino_access_token') || '';
+  };
+
   // Fetch Real Data from Hermes Overview Endpoint
   const fetchData = async (silent = false) => {
     if (!silent) setIsLoading(true);
     else setIsRefreshing(true);
 
     try {
-      const token = sessionStorage.getItem('hermes_admin_token') || 'HERMES_AUTH_CYBER_2026_TRISMEGISTO';
+      const token = await getAdminToken();
+      if (!token) {
+        onLogout();
+        return;
+      }
       const res = await fetch('/api/v1/admin/hermes-overview', {
         headers: {
           'Authorization': `Bearer ${token}`
         }
       });
+
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
 
       if (!res.ok) {
         throw new Error('Error al conectar con la pasarela Hermes');
@@ -155,7 +175,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
     setTogglingCaseId(account.id);
 
     try {
-      const token = sessionStorage.getItem('hermes_admin_token') || 'HERMES_AUTH_CYBER_2026_TRISMEGISTO';
+      const token = await getAdminToken();
+      if (!token) {
+        onLogout();
+        return;
+      }
       const res = await fetch('/api/v1/admin/hermes-toggle-case', {
         method: 'POST',
         headers: {
@@ -168,6 +192,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
           newStatus: newStatus
         })
       });
+
+      if (res.status === 401 || res.status === 403) {
+        onLogout();
+        return;
+      }
 
       if (!res.ok) {
         throw new Error('No se pudo actualizar el estado del caso');
@@ -344,9 +373,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
           <button 
             onClick={() => {
               sessionStorage.removeItem('justino_admin_active');
-              sessionStorage.removeItem('hermes_admin_token');
-              sessionStorage.removeItem('hermes_operator');
-              sessionStorage.clear();
               onLogout();
             }}
             className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-1.5 bg-red-950/30 hover:bg-red-900/50 text-red-400 border border-red-500/30 rounded-lg text-xs font-bold transition-all cursor-pointer active:scale-95 touch-manipulation"
@@ -882,7 +908,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
                               {isPaid ? (
                                 <div>
                                   <span className="font-black text-emerald-400 text-sm shadow-[0_0_8px_rgba(16,185,129,0.3)]">
-                                    +${Number(sale.amount_paid || sale.amount_total || 400).toLocaleString('es-MX', { minimumFractionDigits: 2 })} MXN
+                                    +${Number(sale.amount_paid || sale.amount_total || 480).toLocaleString('es-MX', { minimumFractionDigits: 2 })} MXN
                                   </span>
                                   <div className="text-[9px] text-emerald-300/70">
                                     Ingreso Real
@@ -894,7 +920,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onLogout }) => {
                                     $0.00 MXN
                                   </span>
                                   <div className="text-[10px] text-purple-400 line-through">
-                                    $400.00 MXN
+                                    $480.00 MXN
                                   </div>
                                 </div>
                               ) : (

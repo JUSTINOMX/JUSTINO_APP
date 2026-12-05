@@ -21,6 +21,7 @@ export interface GroundingSource {
 
 export interface Message {
   id: string;
+  turnId?: string;
   text: string;
   sender: 'user' | 'bot';
   timestamp: Date;

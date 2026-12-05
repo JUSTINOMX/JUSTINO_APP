@@ -22,3 +22,15 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+
+# Database backups, exports & dumps (never commit PII or snapshots)
+supabase_backup*.json
+*backup*.json
+*.dump
+*.bak
+*.sql.bak

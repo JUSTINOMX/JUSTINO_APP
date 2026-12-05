@@ -149,18 +149,19 @@ export const generateMasterMarkdown = (
 
   if (state.matter_classification?.primary_matter === 'laboral') {
     md.push('### B. Empleador / Patrón (Contraparte)');
-    const employerName = state.labor_details?.employer_name || state.counterparty_details?.name || 'Comercializadora del Norte';
+    const employerName = state.labor_details?.employer_name || state.counterparty_details?.name || '*(Pendiente de identificar)*';
     md.push(`- **Nombre o Razón Social identificada:** ${employerName}`);
-    md.push(`- **Domicilio de la fuente de trabajo:** ${state.labor_details?.workplace_address || 'Saltillo, Coahuila (por precisar calle y número para citatorio)'}`);
-    md.push(`- **Puesto desempeñado:** ${state.labor_details?.position_title || 'Empleado operativo / administrativo'}`);
-    md.push(`- **Antigüedad aproximada:** ${state.labor_details?.seniority_approx || '3.5 años'}`);
+    const workplaceDisplay = state.labor_details?.workplace_address || (jurisdictionState !== 'Por definir' ? `${jurisdictionCity}, ${jurisdictionState} (por precisar domicilio exacto)` : '*(Pendiente de precisar)*');
+    md.push(`- **Domicilio de la fuente de trabajo:** ${workplaceDisplay}`);
+    md.push(`- **Puesto desempeñado:** ${state.labor_details?.position_title || '*(Pendiente de precisar)*'}`);
+    md.push(`- **Antigüedad aproximada:** ${state.labor_details?.seniority_approx || '*(Por determinar)*'}`);
     md.push(`- **Contrato individual de trabajo:** ${state.labor_details?.contract_status === 'DESCONOCIDO' ? 'DESCONOCIDO (el trabajador declara no recordar si firmó contrato; conforme al art. 26 LFT la omisión es imputable al patrón)' : (state.labor_details?.contract_status || 'DESCONOCIDO')}`);
     md.push('');
     md.push('### C. Relación Laboral y Condiciones de Trabajo');
-    md.push(`- **Horario original:** ${state.labor_details?.schedule_original || 'Jornada habitual previa'}`);
-    md.push(`- **Modificación unilateral:** ${state.labor_details?.schedule_modified || 'Asignación de turnos en sábado sin consentimiento probado'}`);
-    md.push(`- **Aceptación o firma de cambios:** ${state.labor_details?.schedule_change_agreed === 'NO_RECUERDA' ? 'DECLARADO: Declara no recordar haber firmado documentos de aceptación' : 'No acreditada formalmente'}`);
-    md.push(`- **Modo de separación:** ${state.labor_details?.termination_mode || 'Despido verbal comunicado por superior'}`);
+    md.push(`- **Horario original:** ${state.labor_details?.schedule_original || '*(Pendiente de precisar)*'}`);
+    md.push(`- **Modificación unilateral:** ${state.labor_details?.schedule_modified || '*(Pendiente de precisar)*'}`);
+    md.push(`- **Aceptación o firma de cambios:** ${state.labor_details?.schedule_change_agreed === 'NO_RECUERDA' ? 'DECLARADO: Declara no recordar haber firmado documentos de aceptación' : (state.labor_details?.schedule_change_agreed === true ? 'Aceptado por el trabajador' : 'No acreditada formalmente')}`);
+    md.push(`- **Modo de separación:** ${state.labor_details?.termination_mode || '*(Pendiente de precisar)*'}`);
     md.push(`- **Aviso escrito de rescisión (art. 47 LFT):** ${state.labor_details?.written_notice_delivered === false ? 'NO entregado al trabajador (presunción legal de despido injustificado)' : 'Pendiente de verificar entrega formal'}`);
     md.push('');
   } else {
@@ -174,7 +175,7 @@ export const generateMasterMarkdown = (
     md.push('### C. Menores o Personas Beneficiarias');
     const childPart = state.participants?.find((p: any) => p.relationship === 'hijo' || p.relationship === 'menor' || p.role === 'beneficiario' || p.role === 'hijo_menor');
     if (childPart || state.matter_classification?.primary_matter === 'familiar') {
-      md.push(`- **Nombre del menor:** ${childPart?.name || 'Sofía Martínez Ramos'}`);
+      md.push(`- **Nombre del menor:** ${childPart?.name || '*(Pendiente de identificar)*'}`);
       md.push(`- **Estado de filiación legal:** ${state.paternity_filiation?.status === 'disputed' ? 'Disputada / En incertidumbre (posible prueba ADN)' : ((state.paternity_filiation?.status as any) === 'confirmed' || state.paternity_filiation?.status === 'confirmed_formal' ? 'Acreditada' : 'Alegada pendiente de cotejo documental')}`);
       md.push(`- **Cotejo de acta de nacimiento:** ${state.paternity_filiation?.birth_certificate_inspected ? 'Inspeccionada formalmente' : 'NO inspeccionada formalmente (solo mencionada)'}`);
     } else {
@@ -294,8 +295,9 @@ export const generateMasterMarkdown = (
       md.push('');
     });
   } else {
-    md.push('- **Código Civil del Estado de Chihuahua (Arts. 308, 311):** Principio de proporcionalidad en alimentos (posibilidad del deudor vs necesidad del acreedor). Vigencia confirmada.');
-    md.push('- **Código Nacional de Procedimientos Civiles y Familiares:** Procedimiento oral familiar y medidas provisionales. Vigencia oficial DOF.');
+    const jurisdictionLabel = jurisdictionState !== 'Por definir' ? jurisdictionState : 'la entidad federativa correspondiente';
+    md.push(`- **Legislación sustantiva aplicable (${jurisdictionLabel}):** En evaluación normativa según los hechos declarados.`);
+    md.push('- **Código Nacional de Procedimientos Civiles y Familiares / Legislación Procesal Vigente:** Procedimiento aplicable conforme a la jurisdicción competente.');
     md.push('');
   }
 
@@ -484,7 +486,7 @@ export const evaluateIncrementalUpdate = (
         : (matterClassification.primary_matter === 'laboral'
           ? 'despido injustificado aviso rescisión prescripción 2 meses'
           : 'medidas de protección urgentes'));
-    const record = performLegalResearch(topic, currentState.jurisdiction?.state || (matterClassification.primary_matter === 'laboral' ? 'Coahuila' : 'Chihuahua'));
+    const record = performLegalResearch(topic, currentState.jurisdiction?.state || null);
     researchLog = [record];
   }
 
@@ -901,14 +903,17 @@ export const persistMasterMemory = async (
       .single();
 
     if (existingDoc?.id) {
+      const nowIso = new Date().toISOString();
       const { data: updatedDoc, error: updateDocErr } = await supabaseAdmin
         .from('case_vault_documents')
         .update({
           legal_content: markdownContent,
+          requirements: [`version:${version}`, 'status:current', 'origin:system_memory'],
           version: version,
           status: 'current',
           is_latest: true,
-          created_at: new Date().toISOString()
+          origin: 'system_memory',
+          updated_at: nowIso
         })
         .eq('id', existingDoc.id)
         .select('id')
@@ -918,6 +923,7 @@ export const persistMasterMemory = async (
         vaultDocId = updatedDoc.id;
       }
     } else {
+      const nowIso = new Date().toISOString();
       const { data: insertedDoc, error: insertDocErr } = await supabaseAdmin
         .from('case_vault_documents')
         .insert([{
@@ -932,7 +938,8 @@ export const persistMasterMemory = async (
           status: 'current',
           origin: 'system_memory',
           type: 'text/markdown',
-          created_at: new Date().toISOString()
+          created_at: nowIso,
+          updated_at: nowIso
         }])
         .select('id')
         .single();

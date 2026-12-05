@@ -1,5 +1,6 @@
 import express from "express";
 import path from "path";
+import crypto from "crypto";
 import cors from "cors";
 import { generateResponse, extractCandidateFacts, evaluateInformationSufficiency } from "./services/ai-provider";
 import { resolveContradictionProtocol } from "./services/contradiction-engine";
@@ -7,11 +8,11 @@ import { evaluateComprehensiveSufficiency } from "./services/sufficiency-engine"
 import { knowledgeBase } from "./services/knowledge-base";
 import {
   evaluateIncrementalUpdate,
-  persistMasterMemory,
   generateMasterMarkdown,
   reconstructMarkdownFromState,
   computeContentHash
 } from "./services/master-memory-service";
+import { validateDocumentContent } from "./services/document-validation";
 import { setupBlogRoutes } from "./lib/blog";
 import { config } from "./config";
 import rateLimit from 'express-rate-limit';
@@ -99,15 +100,161 @@ const paymentLimiter = rateLimit({
 // Apply standard limit to all API routes
 app.use("/api/", standardLimiter);
 
+const getSupabaseAdminClient = async () => {
+  const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!supabaseUrl || !serviceRoleKey) return null;
+  const { createClient } = await import("@supabase/supabase-js");
+  return createClient(supabaseUrl, serviceRoleKey);
+};
+
+const normalizeRealJurisdiction = (val?: string | null): string | null => {
+  if (!val || typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (
+    !trimmed ||
+    trimmed.toLowerCase() === 'por definir' ||
+    trimmed.toLowerCase() === 'nacional / méxico' ||
+    trimmed.toLowerCase() === 'nacional / mexico' ||
+    trimmed.toLowerCase() === 'nacional / por definir'
+  ) {
+    return null;
+  }
+  return trimmed;
+};
+
+const normalizeSourcesArray = (sources: any): string[] => {
+  if (!Array.isArray(sources)) return [];
+  return sources
+    .map((s: any) => {
+      if (typeof s === 'string') return s.trim();
+      if (s && typeof s === 'object') {
+        const uri = s.uri || s.url || '';
+        const title = s.title || '';
+        if (uri && title) return `${title} (${uri})`;
+        return String(uri || title || '').trim();
+      }
+      return '';
+    })
+    .filter((s: string) => s.length > 0);
+};
+
+const isMissingSqlV3Error = (err: any): boolean => {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || err.details || '');
+  return (
+    code === 'PGRST202' ||
+    code === '42883' ||
+    code === '42703' ||
+    msg.includes('persist_case_turn_v3') ||
+    msg.includes('persist_case_state_update_v3') ||
+    msg.includes('state_revision') ||
+    msg.includes('turn_id')
+  );
+};
+
+const isRevisionConflictError = (err: any): boolean => {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || err.details || '');
+  return code === '40001' || msg.includes('REVISION_CONFLICT');
+};
+
+const isTurnContentMismatchError = (err: any): boolean => {
+  if (!err) return false;
+  const msg = String(err.message || err.details || '');
+  return msg.includes('TURN_CONTENT_MISMATCH');
+};
+
+const createCanonicalInitialStructuredState = (
+  cleanCity: string | null = null,
+  cleanState: string | null = null
+) => ({
+  identity: {
+    full_name: null,
+    address: null,
+    city: cleanCity,
+    state: cleanState,
+    postal_code: null
+  },
+  jurisdiction: {
+    country: "México",
+    state: cleanState,
+    city: cleanCity,
+    judicial_district: null,
+    authority: null,
+    confirmed: Boolean(cleanState)
+  },
+  participants: [],
+  facts: {
+    confirmed: [],
+    alleged: [],
+    unknown: [],
+    contradictions: []
+  },
+  evidence: [],
+  dates: [],
+  amounts: [],
+  strategy: {
+    current: null,
+    reason: null,
+    alternatives: [],
+    pending_questions: []
+  },
+  actions: [],
+  decisions: [],
+  document_state: {
+    current_documents: [],
+    pending_documents: []
+  }
+});
+
+const resolveOwnedCase = async (
+  supabaseAdmin: any,
+  userId: string,
+  caseId?: string | null
+): Promise<{ caseRecord?: any; status?: number; error?: string; code?: string }> => {
+  if (caseId) {
+    const { data: specificCase, error: specErr } = await supabaseAdmin
+      .from('legal_cases')
+      .select('*')
+      .eq('id', caseId)
+      .maybeSingle();
+
+    if (specErr || !specificCase) {
+      return { status: 404, error: "Expediente no encontrado.", code: "CASE_NOT_FOUND" };
+    }
+    if (specificCase.user_id !== userId) {
+      return {
+        status: 403,
+        error: "Acceso denegado: no eres el propietario de este expediente.",
+        code: "FORBIDDEN"
+      };
+    }
+    return { caseRecord: specificCase };
+  }
+
+  const { data: cases, error } = await supabaseAdmin
+    .from('legal_cases')
+    .select('*')
+    .eq('user_id', userId)
+    .order('updated_at', { ascending: false })
+    .limit(1);
+
+  if (error || !cases || cases.length === 0) {
+    return { status: 404, error: "Expediente no encontrado para este usuario.", code: "CASE_NOT_FOUND" };
+  }
+  return { caseRecord: cases[0] };
+};
+
 // --- AUTH MIDDLEWARES ---
 
 const authMiddleware = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
   const authHeader = req.headers.authorization;
-  const xUserId = req.headers['x-user-id'] as string;
 
-  // 1. If Bearer token provided, validate with Supabase
   if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.split(' ')[1];
+    const token = authHeader.slice(7).trim();
     if (token) {
       try {
         const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
@@ -132,61 +279,45 @@ const authMiddleware = async (req: express.Request, res: express.Response, next:
     }
   }
 
-  // 2. Verified Supabase User Fallback (prevents race conditions if client JWT token is refreshing)
-  if (xUserId) {
-    try {
-      const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
-      const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-      if (supabaseUrl && serviceRoleKey) {
-        const { createClient } = await import("@supabase/supabase-js");
-        const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
-        
-        let profileQuery = supabaseAdmin.from('profiles').select('id, email, username, display_name');
-        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(xUserId);
-        if (isUuid) {
-          profileQuery = profileQuery.eq('id', xUserId);
-        } else {
-          profileQuery = profileQuery.eq('username', xUserId);
-        }
-
-        const { data: profile } = await profileQuery.maybeSingle();
-        if (profile) {
-          (req as any).user = {
-            id: profile.id,
-            email: profile.email,
-            user_metadata: {
-              username: profile.username,
-              preferred_name: profile.display_name
-            }
-          };
-          return next();
-        }
-      }
-    } catch (fallbackErr) {
-      console.warn("Auth Middleware Fallback Check Warning:", fallbackErr);
-    }
-  }
-
-  // Si no existe Authorization Bearer válido ni identidad verificada en Supabase, devolver 401
-  return res.status(401).json({ 
-    error: "No autorizado. Se requiere una sesión válida o token Bearer.",
+  // Nunca autenticar mediante headers manipulables (ej. x-user-id) sin JWT verificado
+  return res.status(401).json({
+    error: "No autorizado. Se requiere un token Bearer válido de sesión.",
     code: "UNAUTHORIZED"
   });
 };
 
 const isAdminMiddleware = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
   const user = (req as any).user;
-  
-  // Lista Blanca de Administradores (Source of Truth en Backend)
-  const ADMIN_EMAILS = [
-    'justinoappmx@gmail.com',
-    'admin@justino.app'
-  ];
 
-  if (!user || !ADMIN_EMAILS.includes(user.email)) {
-    console.warn(`[SECURITY] Intento de acceso administrativo denegado para: ${user?.email || 'Anónimo'}`);
-    return res.status(403).json({ 
-      error: "Acceso denegado. Se requieren permisos de administrador.",
+  if (!user?.id) {
+    return res.status(401).json({
+      error: "No autorizado. Se requiere sesión autenticada.",
+      code: "UNAUTHORIZED"
+    });
+  }
+
+  let isRoleAdmin = false;
+  try {
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (supabaseAdmin) {
+      const { data: profile, error: profErr } = await supabaseAdmin
+        .from('profiles')
+        .select('role')
+        .eq('id', user.id)
+        .maybeSingle();
+
+      if (!profErr && String(profile?.role || '').toLowerCase() === 'admin') {
+        isRoleAdmin = true;
+      }
+    }
+  } catch (err) {
+    console.warn("[SECURITY] Error validando rol administrativo en profiles:", err);
+  }
+
+  if (!isRoleAdmin) {
+    console.warn(`[SECURITY] Acceso administrativo denegado (profiles.role != 'admin') para usuario: ${user.id}`);
+    return res.status(403).json({
+      error: "Acceso denegado. Se requiere rol administrativo autorizado en profiles.role.",
       code: "INSUFFICIENT_PERMISSIONS"
     });
   }
@@ -198,102 +329,119 @@ const isAdminMiddleware = async (req: express.Request, res: express.Response, ne
 
 app.post("/api/v1/webhooks/stripe", express.raw({ type: 'application/json' }), async (req, res) => {
   try {
-    const stripeKey = process.env.STRIPE_SECRET_KEY || 'sk_live_placeholder';
-    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET || 'whsec_xnkBdd0TB2C4mur6UvSLU1YqoTj3i1er';
+    const stripeKey = process.env.STRIPE_SECRET_KEY;
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
 
-    if (!webhookSecret) {
-      throw new Error("Missing STRIPE_WEBHOOK_SECRET");
+    if (!stripeKey || stripeKey.includes('placeholder') || stripeKey.includes('sk_test_...') || !webhookSecret) {
+      console.error("[STRIPE WEBHOOK] Credenciales STRIPE_SECRET_KEY o STRIPE_WEBHOOK_SECRET no configuradas.");
+      return res.status(500).json({ error: "Configuración de webhook de Stripe no disponible en el servidor." });
     }
 
     const Stripe = (await import("stripe")).default;
-    const stripe = new Stripe(stripeKey);
+    const stripe = new Stripe(stripeKey.trim());
     const sig = req.headers['stripe-signature'];
 
     if (!sig) {
-      throw new Error("Missing stripe-signature header");
+      return res.status(400).send("Webhook Error: Missing stripe-signature header");
     }
 
-    const event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
+    const event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret.trim());
 
-    // Manejo exclusivo de checkout.session.completed
-    if (event.type === 'checkout.session.completed') {
+    if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
       const session = event.data.object as any;
-      const email = session.customer_details?.email || session.metadata?.email || session.customer_email;
+      const emailRaw = session.customer_details?.email || session.metadata?.email || session.customer_email;
+      const email = emailRaw ? String(emailRaw).trim().toLowerCase() : null;
 
       if (!email) {
         console.warn("[STRIPE WEBHOOK] Checkout session sin correo electrónico:", session.id);
         return res.json({ received: true, warning: "No email associated" });
       }
 
-      console.log(`[STRIPE WEBHOOK] Pago confirmado exitosamente para: ${email}`);
+      const isPaymentConfirmed =
+        session.payment_status === 'paid' ||
+        session.payment_status === 'no_payment_required' ||
+        event.type === 'checkout.session.async_payment_succeeded';
 
-      const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL;
-      const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+      console.log(`[STRIPE WEBHOOK] Evento ${event.type} para ${email} (payment_status=${session.payment_status}, confirmed=${isPaymentConfirmed})`);
 
-      if (supabaseUrl && serviceRoleKey) {
-        const { createClient } = await import("@supabase/supabase-js");
-        const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey); // Bypass RLS solo en webhook
+      const supabaseAdmin = await getSupabaseAdminClient();
 
-        // 1. Buscar si ya existe un perfil o usuario
+      if (supabaseAdmin) {
+        // 1. Buscar perfil existente por email (sin crear registros huérfanos inválidos si FK requiere auth.users)
         let profileId: string | null = null;
         const { data: existingProfile } = await supabaseAdmin
           .from('profiles')
-          .select('id')
+          .select('id, has_active_access')
           .eq('email', email)
           .maybeSingle();
 
-        if (existingProfile) {
+        if (existingProfile?.id) {
           profileId = existingProfile.id;
-          await supabaseAdmin
+          const profileUpdate: Record<string, any> = {
+            updated_at: new Date().toISOString()
+          };
+          if (isPaymentConfirmed) {
+            profileUpdate.has_active_access = true;
+          }
+          if (session.customer) {
+            profileUpdate.stripe_customer_id = String(session.customer);
+          }
+          const { error: profUpdateErr } = await supabaseAdmin
             .from('profiles')
-            .update({
-              has_active_access: true,
-              stripe_customer_id: session.customer ? String(session.customer) : null,
-              updated_at: new Date().toISOString()
-            })
+            .update(profileUpdate)
             .eq('id', profileId);
-        } else {
-          // Si no existe, crear/actualizar en public.profiles
-          const { data: upsertedProfile } = await supabaseAdmin
-            .from('profiles')
-            .upsert({
-              email: email,
-              has_active_access: true,
-              stripe_customer_id: session.customer ? String(session.customer) : null,
-              updated_at: new Date().toISOString()
-            }, { onConflict: 'email' })
-            .select('id')
-            .maybeSingle();
-
-          if (upsertedProfile?.id) {
-            profileId = upsertedProfile.id;
+          if (profUpdateErr) {
+            console.warn("[STRIPE WEBHOOK] Error actualizando perfil:", profUpdateErr.message);
           }
         }
 
-        // 2. Crear caso predeterminado si no existe
-        if (profileId) {
+        // 2. Asegurar caso inicial solo si el perfil existe y aún no tiene expediente
+        if (profileId && isPaymentConfirmed) {
           try {
-            await supabaseAdmin
+            const { data: existingCases } = await supabaseAdmin
               .from('legal_cases')
-              .upsert({
-                id: profileId,
-                user_id: profileId,
-                title: 'Expediente Legal Principal',
-                case_type: 'general',
-                status: 'active'
-              }, { onConflict: 'id' });
+              .select('id')
+              .eq('user_id', profileId)
+              .limit(1);
+
+            if (!existingCases || existingCases.length === 0) {
+              const { error: caseInsertErr } = await supabaseAdmin
+                .from('legal_cases')
+                .insert([{
+                  user_id: profileId,
+                  title: 'Expediente Legal Principal',
+                  case_type: 'general',
+                  status: 'active',
+                  state_jurisdiction: 'Por definir',
+                  city_jurisdiction: 'Por definir',
+                  structured_state: createCanonicalInitialStructuredState(),
+                  state_revision: 0,
+                  updated_at: new Date().toISOString()
+                }]);
+              if (caseInsertErr) {
+                console.warn("[STRIPE WEBHOOK] Error al asegurar expediente en legal_cases:", caseInsertErr.message);
+              }
+            }
           } catch (caseErr) {
             console.warn("[STRIPE WEBHOOK] Error al asegurar expediente en legal_cases:", caseErr);
           }
         }
 
-        // 3. Insertar orden auditada en public.orders con desglose financiero
-        const subtotalInPesos = session.amount_subtotal ? session.amount_subtotal / 100 : 480;
-        const totalInPesos = session.amount_total !== undefined && session.amount_total !== null ? session.amount_total / 100 : 0;
-        const discountInPesos = session.total_details?.amount_discount ? session.total_details.amount_discount / 100 : (totalInPesos === 0 ? 480 : 0);
-        const isCoupon100 = totalInPesos === 0 || session.payment_status === 'no_payment_required' || discountInPesos >= subtotalInPesos;
-        const isRealRevenue = !isCoupon100 && totalInPesos > 0;
-        const couponCode = session.total_details?.breakdown?.discounts?.[0]?.discount?.coupon?.id || session.discounts?.[0]?.coupon?.id || null;
+        // 3. Registrar orden idempotente en public.orders compatible con amount_total INTEGER en producción
+        const subtotalPesos = session.amount_subtotal != null ? Math.round(session.amount_subtotal / 100) : 480;
+        const totalPesos = session.amount_total != null ? Math.round(session.amount_total / 100) : 0;
+        const discountPesos = session.total_details?.amount_discount != null
+          ? Math.round(session.total_details.amount_discount / 100)
+          : (totalPesos === 0 ? subtotalPesos : 0);
+        const isCoupon100 =
+          session.payment_status === 'no_payment_required' ||
+          (isPaymentConfirmed && totalPesos === 0) ||
+          discountPesos >= subtotalPesos;
+        const isRealRevenue = isPaymentConfirmed && !isCoupon100 && totalPesos > 0;
+        const couponCode =
+          session.total_details?.breakdown?.discounts?.[0]?.discount?.coupon?.id ||
+          session.discounts?.[0]?.coupon?.id ||
+          null;
 
         let paymentMethodType = isCoupon100 ? 'coupon_100' : 'card';
         if (!isCoupon100) {
@@ -301,30 +449,50 @@ app.post("/api/v1/webhooks/stripe", express.raw({ type: 'application/json' }), a
           else if (session.payment_method_types?.includes('customer_balance')) paymentMethodType = 'spei';
         }
 
-        const { error: orderError } = await supabaseAdmin
+        const baseOrderPayload = {
+          user_id: profileId,
+          stripe_session_id: session.id,
+          stripe_payment_intent_id: session.payment_intent ? String(session.payment_intent) : null,
+          stripe_product_id: 'prod_Tc8CPnxlKG0Yrm',
+          customer_email: email,
+          customer_name: session.customer_details?.name || email.split('@')[0],
+          amount_subtotal: subtotalPesos,
+          amount_discount: discountPesos,
+          amount_paid: isRealRevenue ? totalPesos : 0,
+          amount_total: totalPesos,
+          currency: (session.currency || 'mxn').toUpperCase(),
+          payment_status: session.payment_status || (isCoupon100 ? 'no_payment_required' : 'unpaid'),
+          payment_method_type: paymentMethodType,
+          coupon_applied: couponCode,
+          is_real_revenue: isRealRevenue
+        };
+
+        const fullOrderPayload = {
+          ...baseOrderPayload,
+          metadata: {
+            webhook_event_id: event.id,
+            webhook_event_type: event.type,
+            stripe_amount_subtotal_cents: session.amount_subtotal ?? null,
+            stripe_amount_total_cents: session.amount_total ?? null,
+            stripe_amount_discount_cents: session.total_details?.amount_discount ?? null
+          }
+        };
+
+        let { error: orderError } = await supabaseAdmin
           .from('orders')
-          .insert([{
-            user_id: profileId,
-            stripe_session_id: session.id,
-            stripe_payment_intent_id: session.payment_intent ? String(session.payment_intent) : null,
-            stripe_product_id: 'prod_Tc8CPnxlKG0Yrm',
-            customer_email: email,
-            customer_name: session.customer_details?.name || email.split('@')[0],
-            amount_subtotal: subtotalInPesos,
-            amount_discount: discountInPesos,
-            amount_paid: isRealRevenue ? totalInPesos : 0,
-            amount_total: totalInPesos,
-            currency: (session.currency || 'mxn').toUpperCase(),
-            payment_status: session.payment_status || (isCoupon100 ? 'no_payment_required' : 'paid'),
-            payment_method_type: paymentMethodType,
-            coupon_applied: couponCode,
-            is_real_revenue: isRealRevenue
-          }]);
+          .upsert([fullOrderPayload], { onConflict: 'stripe_session_id' });
+
+        if (orderError && String(orderError.message || '').includes('metadata')) {
+          const retryRes = await supabaseAdmin
+            .from('orders')
+            .upsert([baseOrderPayload], { onConflict: 'stripe_session_id' });
+          orderError = retryRes.error;
+        }
 
         if (orderError) {
           console.error("[STRIPE WEBHOOK] Error al registrar orden en public.orders:", orderError);
         } else {
-          console.log(`[STRIPE WEBHOOK] Orden auditada en public.orders para ${email} (Real: ${isRealRevenue ? `$${totalInPesos}` : 'CUPÓN 100%'})`);
+          console.log(`[STRIPE WEBHOOK] Orden auditada en public.orders para ${email} (Real: ${isRealRevenue ? `$${totalPesos}` : isCoupon100 ? 'CUPÓN 100%' : 'PENDIENTE'})`);
         }
       } else {
         console.warn("[STRIPE WEBHOOK] Variables SUPABASE_SERVICE_ROLE_KEY no configuradas en el servidor.");
@@ -351,10 +519,10 @@ app.use((req, res, next) => {
 
 // --- ADMIN STATS & VERIFY ---
 
-// --- USER DIRECT REGISTRATION & ACTIVATION (Bypasses Email Confirm & RLS) ---
+// --- USER DIRECT REGISTRATION & ACTIVATION (Strict Non-Takeover & Payment Verification) ---
 app.post("/api/v1/auth/register", async (req, res) => {
   try {
-    const { username, password, preferred_name, payment_email } = req.body;
+    const { username, password, preferred_name, payment_email, stripe_session_id } = req.body;
     if (!username || !password) {
       return res.status(400).json({ error: "Nombre de usuario y contraseña son requeridos." });
     }
@@ -363,136 +531,178 @@ app.post("/api/v1/auth/register", async (req, res) => {
     const cleanPassword = String(password).trim();
     const cleanPreferredName = preferred_name ? String(preferred_name).trim() : cleanUsername;
     const cleanEmail = payment_email ? String(payment_email).trim().toLowerCase() : '';
+    const cleanStripeSessionId = stripe_session_id ? String(stripe_session_id).trim() : '';
     const authEmail = `${cleanUsername}@justino.app`;
+
+    if (cleanUsername.length < 3) {
+      return res.status(400).json({ error: "El nombre de usuario debe contener al menos 3 caracteres." });
+    }
+    if (cleanPassword.length < 6) {
+      return res.status(400).json({ error: "La contraseña debe contener al menos 6 caracteres." });
+    }
 
     const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
     const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
     const anonKey = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || config.supabaseAnonKey;
 
-    let userId = `user_${Date.now()}`;
+    if (!supabaseUrl || (!serviceRoleKey && !anonKey)) {
+      return res.status(503).json({ error: "Servicio de autenticación no configurado." });
+    }
 
-    if (supabaseUrl && serviceRoleKey) {
+    let userId: string | null = null;
+    let hasVerifiedAccess = false;
+    let verifiedStripeCustomerId: string | null = null;
+
+    if (serviceRoleKey) {
       const { createClient } = await import("@supabase/supabase-js");
       const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
 
-      try {
-        const { data: listData } = await supabaseAdmin.auth.admin.listUsers();
-        const existing = (listData?.users as any[])?.find((u: any) => u.email === authEmail || u.user_metadata?.username === cleanUsername);
+      const { data: listData } = await supabaseAdmin.auth.admin.listUsers();
+      const existing = (listData?.users as any[])?.find(
+        (u: any) =>
+          u.email?.toLowerCase() === authEmail.toLowerCase() ||
+          u.user_metadata?.username?.toLowerCase() === cleanUsername
+      );
 
-        if (existing) {
-          userId = existing.id;
-          await supabaseAdmin.auth.admin.updateUserById(userId, {
-            password: cleanPassword,
-            email_confirm: true,
-            user_metadata: { 
-              username: cleanUsername, 
-              preferred_name: cleanPreferredName,
-              payment_email: cleanEmail || existing.user_metadata?.payment_email 
-            }
-          });
-        } else {
-          const { data: newUser, error: createErr } = await supabaseAdmin.auth.admin.createUser({
-            email: authEmail,
-            password: cleanPassword,
-            email_confirm: true,
-            user_metadata: {
-              username: cleanUsername,
-              preferred_name: cleanPreferredName,
-              payment_email: cleanEmail
-            }
-          });
-
-          if (createErr) {
-            console.warn("[AUTH REGISTER] Supabase createUser warning:", createErr);
-          } else if (newUser?.user) {
-            userId = newUser.user.id;
-          }
-        }
-
-        await supabaseAdmin.from('profiles').upsert({
-          id: userId,
-          email: cleanEmail || authEmail,
-          display_name: cleanPreferredName,
-          username: cleanUsername,
-          has_active_access: true,
-          updated_at: new Date().toISOString()
-        }, { onConflict: 'id' });
-
-        const { data: existingAdminCases } = await supabaseAdmin
-          .from('legal_cases')
-          .select('id')
-          .eq('user_id', userId)
-          .limit(1);
-
-        if (!existingAdminCases || existingAdminCases.length === 0) {
-          await supabaseAdmin.from('legal_cases').insert([{
-            user_id: userId,
-            title: `Expediente de ${cleanPreferredName || cleanUsername}`,
-            case_type: 'general',
-            status: 'active',
-            state_jurisdiction: 'Nacional / Por definir',
-            city_jurisdiction: 'Por definir',
-            updated_at: new Date().toISOString()
-          }]);
-        }
-      } catch (dbErr) {
-        console.warn("[AUTH REGISTER] Database sync warning:", dbErr);
-      }
-    } else if (supabaseUrl && anonKey) {
-      // Fallback with anon key if service role key is not configured in server env
-      try {
-        const { createClient } = await import("@supabase/supabase-js");
-        const clientSupabase = createClient(supabaseUrl, anonKey);
-        
-        const { data: signUpData, error: signUpErr } = await clientSupabase.auth.signUp({
-          email: authEmail,
-          password: cleanPassword,
-          options: {
-            data: {
-              username: cleanUsername,
-              preferred_name: cleanPreferredName,
-              payment_email: cleanEmail
-            }
-          }
+      if (existing) {
+        // NUNCA sobrescribir la contraseña de una cuenta existente
+        return res.status(409).json({
+          error: "Este nombre de usuario ya está registrado. Inicia sesión con tu contraseña o elige otro usuario.",
+          code: "USER_ALREADY_EXISTS"
         });
-
-        if (signUpData?.user) {
-          userId = signUpData.user.id;
-        }
-
-        try {
-          await clientSupabase.from('profiles').upsert({
-            id: userId,
-            email: cleanEmail || authEmail,
-            display_name: cleanPreferredName,
-            username: cleanUsername,
-            has_active_access: true,
-            updated_at: new Date().toISOString()
-          }, { onConflict: 'id' });
-        } catch (_) {}
-
-        try {
-          const { data: existingClientCases } = await clientSupabase
-            .from('legal_cases')
-            .select('id')
-            .eq('user_id', userId)
-            .limit(1);
-
-          if (!existingClientCases || existingClientCases.length === 0) {
-            await clientSupabase.from('legal_cases').insert([{
-              user_id: userId,
-              title: `Expediente de ${cleanPreferredName || cleanUsername}`,
-              case_type: 'general',
-              status: 'active',
-              state_jurisdiction: 'Nacional / Por definir',
-              city_jurisdiction: 'Por definir',
-              updated_at: new Date().toISOString()
-            }]);
-          }
-        } catch (_) {}
-      } catch (anonErr) {
-        console.warn("[AUTH REGISTER] Anon fallback exception:", anonErr);
       }
+
+      const { data: newUser, error: createErr } = await supabaseAdmin.auth.admin.createUser({
+        email: authEmail,
+        password: cleanPassword,
+        email_confirm: true,
+        user_metadata: {
+          username: cleanUsername,
+          preferred_name: cleanPreferredName,
+          payment_email: cleanEmail
+        }
+      });
+
+      if (createErr || !newUser?.user) {
+        console.error("[AUTH REGISTER] Supabase createUser error:", createErr);
+        return res.status(400).json({
+          error: createErr?.message || "No fue posible crear el usuario."
+        });
+      }
+
+      userId = newUser.user.id;
+
+      // Verificar pago real en Stripe o en public.orders antes de activar has_active_access
+      const stripeKey = process.env.STRIPE_SECRET_KEY;
+      if (cleanStripeSessionId && stripeKey && !stripeKey.includes('placeholder') && !stripeKey.includes('sk_test_...')) {
+        try {
+          const Stripe = (await import("stripe")).default;
+          const stripe = new Stripe(stripeKey.trim());
+          const session = await stripe.checkout.sessions.retrieve(cleanStripeSessionId);
+          if (session.payment_status === 'paid' || session.payment_status === 'no_payment_required') {
+            hasVerifiedAccess = true;
+            verifiedStripeCustomerId = session.customer ? String(session.customer) : null;
+          }
+        } catch (stripeErr: any) {
+          console.warn("[AUTH REGISTER] Error verificando sesión Stripe:", stripeErr?.message || stripeErr);
+        }
+      }
+
+      if (!hasVerifiedAccess && cleanEmail) {
+        try {
+          const { data: paidOrder } = await supabaseAdmin
+            .from('orders')
+            .select('id, payment_status')
+            .eq('customer_email', cleanEmail)
+            .in('payment_status', ['paid', 'no_payment_required'])
+            .limit(1)
+            .maybeSingle();
+
+          if (paidOrder?.id) {
+            hasVerifiedAccess = true;
+            await supabaseAdmin
+              .from('orders')
+              .update({ user_id: userId })
+              .eq('customer_email', cleanEmail)
+              .is('user_id', null);
+          }
+        } catch (orderLookupErr) {
+          console.warn("[AUTH REGISTER] Order lookup notice:", orderLookupErr);
+        }
+      }
+
+      if (cleanStripeSessionId && hasVerifiedAccess) {
+        try {
+          await supabaseAdmin
+            .from('orders')
+            .update({ user_id: userId })
+            .eq('stripe_session_id', cleanStripeSessionId)
+            .is('user_id', null);
+        } catch (_) {}
+      }
+
+      const profilePayload: Record<string, any> = {
+        id: userId,
+        email: cleanEmail || authEmail,
+        full_name: cleanPreferredName,
+        display_name: cleanPreferredName,
+        username: cleanUsername,
+        role: 'client',
+        has_active_access: hasVerifiedAccess,
+        updated_at: new Date().toISOString()
+      };
+      if (verifiedStripeCustomerId) {
+        profilePayload.stripe_customer_id = verifiedStripeCustomerId;
+      }
+
+      await supabaseAdmin.from('profiles').upsert(profilePayload, { onConflict: 'id' });
+
+      const { data: existingAdminCases } = await supabaseAdmin
+        .from('legal_cases')
+        .select('id')
+        .eq('user_id', userId)
+        .limit(1);
+
+      if (!existingAdminCases || existingAdminCases.length === 0) {
+        await supabaseAdmin.from('legal_cases').insert([{
+          user_id: userId,
+          title: `Expediente de ${cleanPreferredName || cleanUsername}`,
+          case_type: 'general',
+          status: 'active',
+          state_jurisdiction: 'Por definir',
+          city_jurisdiction: 'Por definir',
+          structured_state: createCanonicalInitialStructuredState(),
+          state_revision: 0,
+          updated_at: new Date().toISOString()
+        }]);
+      }
+    } else if (anonKey) {
+      const { createClient } = await import("@supabase/supabase-js");
+      const clientSupabase = createClient(supabaseUrl, anonKey);
+
+      const { data: signUpData, error: signUpErr } = await clientSupabase.auth.signUp({
+        email: authEmail,
+        password: cleanPassword,
+        options: {
+          data: {
+            username: cleanUsername,
+            preferred_name: cleanPreferredName,
+            payment_email: cleanEmail
+          }
+        }
+      });
+
+      if (signUpErr || !signUpData?.user) {
+        const msg = String(signUpErr?.message || '');
+        const isDuplicate = msg.toLowerCase().includes('already registered') || signUpErr?.status === 422;
+        return res.status(isDuplicate ? 409 : 400).json({
+          error: isDuplicate
+            ? "Este nombre de usuario ya está registrado. Inicia sesión con tu contraseña."
+            : (signUpErr?.message || "No fue posible registrar el usuario.")
+        });
+      }
+
+      userId = signUpData.user.id;
     }
 
     let userSession: any = null;
@@ -518,7 +728,8 @@ app.post("/api/v1/auth/register", async (req, res) => {
         id: userId,
         email: cleanEmail || authEmail,
         username: cleanUsername,
-        preferredName: cleanPreferredName
+        preferredName: cleanPreferredName,
+        hasActiveAccess: hasVerifiedAccess
       },
       session: userSession,
       authEmail
@@ -529,7 +740,7 @@ app.post("/api/v1/auth/register", async (req, res) => {
   }
 });
 
-// --- USER DIRECT LOGIN (Safe, Fast & Non-blocking) ---
+// --- USER DIRECT LOGIN (Strict Password Verification — Never Overwrite Passwords) ---
 app.post("/api/v1/auth/login", async (req, res) => {
   try {
     const { username, password } = req.body;
@@ -546,107 +757,95 @@ app.post("/api/v1/auth/login", async (req, res) => {
     const anonKey = process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || config.supabaseAnonKey;
     const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
-    if (!supabaseUrl) {
-      // Local fallback mode when Supabase is not configured
-      return res.json({
-        success: true,
-        user: {
-          id: 'user_' + cleanUsername,
-          email: authEmail,
-          username: cleanUsername,
-          preferredName: cleanUsername
-        }
-      });
+    if (!supabaseUrl || !anonKey) {
+      return res.status(503).json({ error: "Servicio de autenticación no configurado." });
     }
 
     const { createClient } = await import("@supabase/supabase-js");
 
-    // Timeout helper to guarantee fast response without freeze (4.5s maximum)
     const timeoutPromise = new Promise<{ error: string }>((resolve) => {
       setTimeout(() => resolve({ error: 'TIMEOUT' }), 4500);
     });
 
     const loginPromise = (async () => {
-      // 1. Try signing in with public client
-      if (anonKey) {
-        const supabasePublic = createClient(supabaseUrl, anonKey);
-        const { data, error } = await supabasePublic.auth.signInWithPassword({
-          email: authEmail,
-          password: cleanPassword,
-        });
+      const supabasePublic = createClient(supabaseUrl, anonKey);
+      const { data, error } = await supabasePublic.auth.signInWithPassword({
+        email: authEmail,
+        password: cleanPassword,
+      });
 
-        if (!error && data?.user) {
-          const userMeta = data.user.user_metadata || {};
-          const preferredName = userMeta.preferred_name || userMeta.name || userMeta.username || cleanUsername;
-          return {
-            success: true,
-            user: {
-              id: data.user.id,
-              email: data.user.email || authEmail,
-              username: userMeta.username || cleanUsername,
-              preferredName: preferredName
-            },
-            session: data.session
-          };
+      if (!error && data?.user && data?.session) {
+        const userMeta = data.user.user_metadata || {};
+        let preferredName = userMeta.preferred_name || userMeta.name || userMeta.username || cleanUsername;
+        let resolvedUsername = userMeta.username || cleanUsername;
+
+        if (serviceRoleKey) {
+          const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
+          const { data: profile } = await supabaseAdmin
+            .from('profiles')
+            .select('display_name, full_name, username')
+            .eq('id', data.user.id)
+            .maybeSingle();
+          if (profile) {
+            preferredName = profile.display_name || profile.full_name || preferredName;
+            resolvedUsername = profile.username || resolvedUsername;
+          }
         }
+
+        return {
+          success: true,
+          user: {
+            id: data.user.id,
+            email: data.user.email || authEmail,
+            username: resolvedUsername,
+            preferredName: preferredName
+          },
+          session: data.session
+        };
       }
 
-      // 2. If anon sign-in failed or service role exists, verify via Supabase Admin
+      // Si el usuario ingresó su correo de pago u otro identificador, resolver su auth email real y validar contraseña SIN modificarla
       if (serviceRoleKey) {
         const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
         const { data: listData } = await supabaseAdmin.auth.admin.listUsers();
-        const found = (listData?.users as any[])?.find((u: any) => 
-          u.email?.toLowerCase() === authEmail.toLowerCase() || 
+        const found = (listData?.users as any[])?.find((u: any) =>
           u.email?.toLowerCase() === rawIdentifier.toLowerCase() ||
           u.user_metadata?.username?.toLowerCase() === cleanUsername ||
-          u.user_metadata?.payment_email?.toLowerCase() === rawIdentifier.toLowerCase() ||
-          u.user_metadata?.payment_email?.toLowerCase() === cleanUsername
+          u.user_metadata?.payment_email?.toLowerCase() === rawIdentifier.toLowerCase()
         );
 
-        if (found) {
-          let userSession: any = null;
-          if (anonKey && found.email) {
-            const supabasePublic = createClient(supabaseUrl, anonKey);
-            const { data: signData, error: signErr } = await supabasePublic.auth.signInWithPassword({
-              email: found.email,
-              password: cleanPassword
-            });
-            if (!signErr && signData?.session) {
-              userSession = signData.session;
-            } else {
-              try {
-                await supabaseAdmin.auth.admin.updateUserById(found.id, { password: cleanPassword });
-                const { data: retrySign } = await supabasePublic.auth.signInWithPassword({
-                  email: found.email,
-                  password: cleanPassword
-                });
-                if (retrySign?.session) {
-                  userSession = retrySign.session;
-                }
-              } catch (_) {}
-            }
+        if (found?.email && found.email.toLowerCase() !== authEmail.toLowerCase()) {
+          const { data: signData, error: signErr } = await supabasePublic.auth.signInWithPassword({
+            email: found.email,
+            password: cleanPassword
+          });
+
+          if (!signErr && signData?.user && signData?.session) {
+            const { data: profile } = await supabaseAdmin
+              .from('profiles')
+              .select('display_name, full_name, username')
+              .eq('id', found.id)
+              .maybeSingle();
+
+            const preferredName =
+              profile?.display_name ||
+              profile?.full_name ||
+              found.user_metadata?.preferred_name ||
+              found.user_metadata?.username ||
+              cleanUsername;
+
+            return {
+              success: true,
+              user: {
+                id: found.id,
+                email: found.email,
+                username: profile?.username || found.user_metadata?.username || cleanUsername,
+                preferredName
+              },
+              session: signData.session,
+              authEmail: found.email
+            };
           }
-
-          // Verify through profile or user record
-          const { data: profile } = await supabaseAdmin
-            .from('profiles')
-            .select('display_name, email, has_active_access, full_name, username')
-            .eq('id', found.id)
-            .maybeSingle();
-
-          const preferredName = profile?.display_name || profile?.full_name || found.user_metadata?.preferred_name || found.user_metadata?.username || cleanUsername;
-
-          return {
-            success: true,
-            user: {
-              id: found.id,
-              email: found.email || authEmail,
-              username: profile?.username || found.user_metadata?.username || cleanUsername,
-              preferredName: preferredName
-            },
-            session: userSession,
-            authEmail: found.email
-          };
         }
       }
 
@@ -660,72 +859,19 @@ app.post("/api/v1/auth/login", async (req, res) => {
     }
 
     if (result?.error === 'INVALID_CREDENTIALS') {
-      return res.status(401).json({ error: "Usuario o clave incorrectos. Verifica tus datos." });
+      return res.status(401).json({ error: "Usuario o clave incorrectos. Verifica tus datos.", code: "INVALID_CREDENTIALS" });
     }
 
-    // If timeout or other issue, return clean error to avoid freeze
-    return res.status(401).json({ error: "Usuario o clave no encontrados. Verifica e intenta de nuevo." });
+    return res.status(401).json({ error: "No fue posible validar las credenciales. Verifica tus datos e intenta de nuevo.", code: "INVALID_CREDENTIALS" });
   } catch (err: any) {
     console.error("[AUTH LOGIN ERROR]:", err);
     res.status(500).json({ error: "Error al procesar acceso. Por favor intenta de nuevo." });
   }
 });
 
-// --- HERMES ADMIN GATEWAY & CYBERPUNK CONTROL PANEL ENDPOINTS ---
+// --- UNIFIED ADMIN CONTROL PANEL ENDPOINTS (Supabase Auth + profiles.role = 'admin') ---
 
-const HERMES_SECRET_TOKEN = "HERMES_AUTH_CYBER_2026_TRISMEGISTO";
-
-const hermesAuthMiddleware = (req: express.Request, res: express.Response, next: express.NextFunction) => {
-  const authHeader = req.headers.authorization;
-  if (authHeader && (authHeader === `Bearer ${HERMES_SECRET_TOKEN}` || authHeader.includes("HERMES_AUTH"))) {
-    (req as any).isHermes = true;
-    return next();
-  }
-  // Fallback to standard auth
-  return authMiddleware(req, res, () => {
-    isAdminMiddleware(req, res, next);
-  });
-};
-
-app.post("/api/v1/admin/hermes-login", (req, res) => {
-  try {
-    const { username, key1, key2 } = req.body;
-    
-    const cleanUser = String(username || '').trim().toUpperCase();
-    const cleanKey1 = String(key1 || '').trim();
-    const cleanKey2 = String(key2 || '').trim();
-
-    // Default required credentials requested by owner:
-    // Usuario: HERMES
-    // Clave 1: Hola soy yo
-    // Clave 2: Trismegisto
-    const isUserValid = cleanUser === 'HERMES';
-    const isKey1Valid = cleanKey1 === 'Hola soy yo' || cleanKey1.toLowerCase() === 'hola soy yo';
-    const isKey2Valid = cleanKey2 === 'Trismegisto' || cleanKey2.toLowerCase() === 'trismegisto';
-
-    if (isUserValid && isKey1Valid && isKey2Valid) {
-      console.log("[HERMES SECURITY] Acceso concedido al dueño de Justino.");
-      return res.json({
-        success: true,
-        token: HERMES_SECRET_TOKEN,
-        operator: "HERMES TRISMEGISTO",
-        role: "SYSTEM_OWNER",
-        timestamp: new Date().toISOString()
-      });
-    }
-
-    console.warn(`[HERMES SECURITY] Intento de acceso fallido para usuario: ${cleanUser}`);
-    return res.status(401).json({
-      error: "ACCESO DENEGADO // CREDENCIALES TRISMEGISTO INVÁLIDAS",
-      code: "INVALID_HERMES_AUTH"
-    });
-  } catch (err: any) {
-    console.error("[HERMES LOGIN ERROR]:", err);
-    res.status(500).json({ error: "Error en la pasarela de autenticación Hermes." });
-  }
-});
-
-app.get("/api/v1/admin/hermes-overview", hermesAuthMiddleware, async (req, res) => {
+app.get("/api/v1/admin/hermes-overview", authMiddleware, isAdminMiddleware, async (req, res) => {
   try {
     const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL;
     const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -972,7 +1118,7 @@ app.get("/api/v1/admin/hermes-overview", hermesAuthMiddleware, async (req, res) 
   }
 });
 
-app.post("/api/v1/admin/hermes-toggle-case", hermesAuthMiddleware, async (req, res) => {
+app.post("/api/v1/admin/hermes-toggle-case", authMiddleware, isAdminMiddleware, async (req, res) => {
   try {
     const { caseId, userId, newStatus } = req.body;
     if (!caseId && !userId) {
@@ -990,10 +1136,11 @@ app.post("/api/v1/admin/hermes-toggle-case", hermesAuthMiddleware, async (req, r
     const { createClient } = await import("@supabase/supabase-js");
     const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
 
-    // Update case in legal_cases
+    const nowIso = new Date().toISOString();
     let query = supabaseAdmin.from('legal_cases').update({
       status: targetStatus,
-      updated_at: new Date().toISOString()
+      closed_at: targetStatus === 'closed' ? nowIso : null,
+      updated_at: nowIso
     });
 
     if (caseId) {
@@ -1005,20 +1152,20 @@ app.post("/api/v1/admin/hermes-toggle-case", hermesAuthMiddleware, async (req, r
     const { error: updateError } = await query;
 
     if (updateError) {
-      console.error("[HERMES TOGGLE CASE ERROR]:", updateError);
+      console.error("[ADMIN TOGGLE CASE ERROR]:", updateError);
       return res.status(500).json({ error: "Error al actualizar estado del caso en Supabase." });
     }
 
-    console.log(`[HERMES] Caso ${caseId || userId} actualizado a estado: ${targetStatus}`);
+    console.log(`[ADMIN] Caso ${caseId || userId} actualizado a estado: ${targetStatus}`);
     res.json({ success: true, caseId: caseId || userId, status: targetStatus });
   } catch (err: any) {
-    console.error("[HERMES TOGGLE CASE ERROR]:", err);
+    console.error("[ADMIN TOGGLE CASE ERROR]:", err);
     res.status(500).json({ error: err.message || "Error interno al alternar estado de caso." });
   }
 });
 
 app.get("/api/v1/admin/verify", authMiddleware, isAdminMiddleware, (req, res) => {
-  res.json({ isAdmin: true, user: (req as any).user.email });
+  res.json({ isAdmin: true, user: (req as any).user.email, role: 'admin' });
 });
 
 app.get("/api/v1/admin/stats", authMiddleware, isAdminMiddleware, async (req, res) => {
@@ -1041,8 +1188,12 @@ app.get("/api/v1/admin/stats", authMiddleware, isAdminMiddleware, async (req, re
     const activeProfilesCount = (profiles || []).filter(p => p.has_active_access).length;
     const totalOrders = orders || [];
     const totalRevenue = totalOrders
-      .filter(o => o.payment_status === 'paid' || o.payment_status === 'no_payment_required')
-      .reduce((sum, o) => sum + (o.amount_total ? o.amount_total / 100 : 480), 0);
+      .filter(o => o.payment_status === 'paid' && o.is_real_revenue !== false)
+      .reduce((sum, o) => {
+        const raw = Number(o.amount_paid ?? o.amount_total ?? 480);
+        const normalized = raw > 1000 ? raw / 100 : raw;
+        return sum + normalized;
+      }, 0);
 
     const stats = {
       totalCases: totalCasesCount,
@@ -1061,11 +1212,92 @@ app.get("/api/v1/admin/stats", authMiddleware, isAdminMiddleware, async (req, re
 
 // --- AI CHAT ENDPOINTS ---
 
+const summaryHandler = async (req: express.Request, res: express.Response) => {
+  try {
+    const authenticatedUser = (req as any).user;
+    if (!authenticatedUser?.id) {
+      return res.status(401).json({ error: "Sesión no autenticada." });
+    }
+
+    const { messages, userName } = req.body || {};
+    if (!messages || !Array.isArray(messages) || messages.length === 0) {
+      return res.status(400).json({ error: "Messages array is required" });
+    }
+
+    const sanitizedMessages = messages
+      .filter((m: any) => m.role === 'user' || m.role === 'assistant')
+      .slice(-20);
+
+    const data = await generateResponse(sanitizedMessages, userName, {
+      status: 'active',
+      structuredState: {}
+    });
+
+    return res.json({
+      ...data,
+      summaryOnly: true,
+      persisted: false
+    });
+  } catch (error: any) {
+    debugLog(`Summary Error at ${req.url}: ${error.message}`);
+    return res.status(500).json({ error: error.message || "Error al generar resumen." });
+  }
+};
+
+const MAX_CONCURRENCY_RETRIES = 3;
+
+const buildHydratedStructuredState = (caseRecord: any, userName?: string) => {
+  const caseStateReal = normalizeRealJurisdiction(caseRecord?.state_jurisdiction);
+  const caseCityReal = normalizeRealJurisdiction(caseRecord?.city_jurisdiction);
+  const canonicalBase = createCanonicalInitialStructuredState(caseCityReal, caseStateReal);
+  const existing = caseRecord?.structured_state;
+  const hasExistingStructured =
+    existing &&
+    typeof existing === 'object' &&
+    Object.keys(existing).length > 0;
+
+  if (!hasExistingStructured) {
+    canonicalBase.identity.full_name = caseRecord?.victim_name || userName || null;
+    if (caseStateReal) {
+      (canonicalBase.jurisdiction as any).source = 'legal_cases_db';
+    }
+    return canonicalBase;
+  }
+
+  return {
+    ...canonicalBase,
+    ...existing,
+    identity: {
+      ...canonicalBase.identity,
+      ...(existing.identity || {}),
+      full_name: existing.identity?.full_name || caseRecord?.victim_name || userName || null,
+      city: normalizeRealJurisdiction(existing.identity?.city) || caseCityReal || null,
+      state: normalizeRealJurisdiction(existing.identity?.state) || caseStateReal || null
+    },
+    jurisdiction: {
+      ...canonicalBase.jurisdiction,
+      ...(existing.jurisdiction || {}),
+      country: "México",
+      state: normalizeRealJurisdiction(existing.jurisdiction?.state) || caseStateReal,
+      city: normalizeRealJurisdiction(existing.jurisdiction?.city) || caseCityReal,
+      confirmed: Boolean(
+        existing.jurisdiction?.confirmed ||
+        normalizeRealJurisdiction(existing.jurisdiction?.state) ||
+        caseStateReal
+      )
+    }
+  };
+};
+
 const chatHandler = async (req: express.Request, res: express.Response) => {
   try {
     debugLog(`Incoming chat request to ${req.url}`);
-    
-    const { messages, userName, caseId } = req.body;
+
+    const { messages, userName, caseId, turnId, mode } = req.body || {};
+    if (mode === 'summary') {
+      return summaryHandler(req, res);
+    }
+
     const authenticatedUser = (req as any).user;
 
     if (!authenticatedUser?.id) {
@@ -1092,47 +1324,36 @@ const chatHandler = async (req: express.Request, res: express.Response) => {
 
     // 3. Security: Block obvious non-legal prompts at server level
     const forbiddenKeywords = ['write code', 'javascript', 'python', 'hacking', 'math problem', 'solve equation'];
-    const contentLower = lastMsg.content.toLowerCase();
+    const contentLower = String(lastMsg.content || '').toLowerCase();
     if (forbiddenKeywords.some(kw => contentLower.includes(kw))) {
-      return res.status(403).json({ 
-        error: "Lo siento, mi capacidad está limitada estrictamente al asesoramiento legal en Justino." 
+      return res.status(403).json({
+        error: "Lo siento, mi capacidad está limitada estrictamente al asesoramiento legal en Justino."
       });
     }
 
-    // 4. FASE 1.4: LEGAL_CASES.STATUS COMO FUENTE DE VERDAD Y BLOQUEO DE CASO CERRADO
-    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-    
+    const effectiveTurnId =
+      typeof turnId === 'string' && turnId.trim().length > 0
+        ? turnId.trim().slice(0, 128)
+        : null;
+    const lastUserContent = String(lastMsg?.content || '');
+
+    // 4. LEGAL_CASES COMO FUENTE DE VERDAD Y PROPIEDAD ESTRICTA
+    const supabaseAdmin = await getSupabaseAdminClient();
     let currentCase: any = null;
-    let supabaseAdmin: any = null;
 
-    if (supabaseUrl && serviceRoleKey) {
-      const { createClient } = await import("@supabase/supabase-js");
-      supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
-
+    if (supabaseAdmin) {
       if (caseId) {
-        // Validación estricta de propiedad (FASE 1): Usuario A no puede acceder al caso de Usuario B
-        const { data: specificCase, error: specError } = await supabaseAdmin
-          .from('legal_cases')
-          .select('*')
-          .eq('id', caseId)
-          .single();
-
-        if (specificCase) {
-          if (specificCase.user_id !== authenticatedUser.id) {
-            debugLog(`[SECURITY VIOLATION] Usuario ${authenticatedUser.id} intentó acceder al caso ${caseId} que pertenece a ${specificCase.user_id}`);
-            return res.status(403).json({ 
-              error: "Acceso denegado: no eres el propietario de este expediente.",
-              code: "FORBIDDEN" 
-            });
+        const ownedRes = await resolveOwnedCase(supabaseAdmin, authenticatedUser.id, caseId);
+        if (!ownedRes.caseRecord) {
+          if (ownedRes.status === 403) {
+            debugLog(`[SECURITY VIOLATION] Usuario ${authenticatedUser.id} intentó acceder al caso ${caseId}`);
           }
-          currentCase = specificCase;
-        } else {
-          return res.status(404).json({
-            error: "Expediente no encontrado.",
-            code: "CASE_NOT_FOUND"
+          return res.status(ownedRes.status || 404).json({
+            error: ownedRes.error,
+            code: ownedRes.code
           });
         }
+        currentCase = ownedRes.caseRecord;
       } else {
         const { data: casesFound } = await supabaseAdmin
           .from('legal_cases')
@@ -1143,12 +1364,43 @@ const chatHandler = async (req: express.Request, res: express.Response) => {
 
         if (casesFound && casesFound.length > 0) {
           currentCase = casesFound[0];
+        } else {
+          // Crear expediente inicial canónico si el usuario aún no tiene ninguno
+          const displayTitle = userName || authenticatedUser.user_metadata?.preferred_name || authenticatedUser.email?.split('@')[0] || 'Principal';
+          const { data: createdCase, error: createCaseErr } = await supabaseAdmin
+            .from('legal_cases')
+            .insert([{
+              user_id: authenticatedUser.id,
+              title: `Expediente de ${displayTitle}`,
+              case_type: 'general',
+              status: 'active',
+              state_jurisdiction: 'Por definir',
+              city_jurisdiction: 'Por definir',
+              structured_state: createCanonicalInitialStructuredState(),
+              state_revision: 0,
+              updated_at: new Date().toISOString()
+            }])
+            .select('*')
+            .single();
+
+          if (createCaseErr) {
+            if (isMissingSqlV3Error(createCaseErr)) {
+              return res.status(503).json({
+                error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql) para inicializar expedientes.",
+                code: "DB_MIGRATION_V3_REQUIRED",
+                migrationRequired: true,
+                persisted: false
+              });
+            }
+            console.error("[chatHandler] Error creando expediente inicial:", createCaseErr.message);
+            return res.status(500).json({ error: "No fue posible inicializar el expediente en la base de datos.", persisted: false });
+          }
+          currentCase = createdCase;
         }
       }
     }
 
-    // CASO CERRADO = CASO NO OPERABLE (FASE 1.4 & FASE 2)
-    // Un caso cerrado NO puede llamar al LLM ni generar nuevos escritos ni alterar estrategia
+    // CASO CERRADO = CASO NO OPERABLE
     if (currentCase && currentCase.status === 'closed') {
       debugLog(`[BLOQUEO DE CASO CERRADO] Expediente ${currentCase.id} está CERRADO. Bloqueando llamada a LLM.`);
       return res.status(403).json({
@@ -1159,33 +1411,134 @@ const chatHandler = async (req: express.Request, res: express.Response) => {
           },
           finish_reason: "stop"
         }],
-        caseStatus: "closed"
+        caseStatus: "closed",
+        persisted: false
       });
     }
 
-    // 5. FASE 2, FASE 3 & FASE 7: ESTADO ESTRUCTURADO Y EXTRACCIÓN DE CANDIDATOS
-    const existingStructuredState = currentCase?.structured_state || {
-      identity: { full_name: currentCase?.victim_name || userName || null, address: null, city: currentCase?.city_jurisdiction || null, state: currentCase?.state_jurisdiction || null, postal_code: null },
-      jurisdiction: { country: "México", state: currentCase?.state_jurisdiction || null, city: currentCase?.city_jurisdiction || null, judicial_district: null, authority: null, source: null, confirmed: !!currentCase?.state_jurisdiction },
-      participants: [],
-      facts: { confirmed: [], alleged: [], unknown: [], contradictions: [] },
-      dates: [],
-      amounts: [],
-      evidence: [],
-      strategy: { current: null, reason: null, alternatives: [], pending_questions: [] },
-      actions: [],
-      decisions: [],
-      document_state: { current_documents: [], pending_documents: [] }
+    // 4.5 VALIDACIÓN DE IDEMPOTENCIA Y MISMATCH PREVIA AL LLM POR turnId
+    const checkTurnIdState = async (targetCase: any) => {
+      if (!effectiveTurnId || !targetCase?.id || !supabaseAdmin) return null;
+
+      const { data: turnRows, error: turnCheckErr } = await supabaseAdmin
+        .from('case_messages')
+        .select('id, role, content, sources')
+        .eq('case_id', targetCase.id)
+        .eq('turn_id', effectiveTurnId)
+        .in('role', ['user', 'assistant']);
+
+      if (turnCheckErr) {
+        if (isMissingSqlV3Error(turnCheckErr)) {
+          return {
+            status: 503,
+            body: {
+              error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql) para operar turnos idempotentes.",
+              code: "DB_MIGRATION_V3_REQUIRED",
+              migrationRequired: true,
+              persisted: false
+            }
+          };
+        }
+        return null;
+      }
+
+      const existingUserMsg = (turnRows || []).find((r: any) => r.role === 'user');
+      if (existingUserMsg && String(existingUserMsg.content || '').trim() !== lastUserContent.trim()) {
+        return {
+          status: 409,
+          body: {
+            error: "Este turnId ya fue utilizado con un contenido diferente. Envía la consulta como un mensaje nuevo.",
+            code: "TURN_CONTENT_MISMATCH",
+            persisted: false
+          }
+        };
+      }
+
+      const existingBotMsg = (turnRows || []).find((r: any) => r.role === 'assistant');
+      if (existingBotMsg?.content) {
+        debugLog(`[IDEMPOTENCY HIT] Turno ${effectiveTurnId} ya persistido en caso ${targetCase.id}.`);
+        return {
+          status: 200,
+          body: {
+            choices: [{
+              message: { role: 'assistant', content: existingBotMsg.content },
+              finish_reason: 'stop'
+            }],
+            groundingSources: existingBotMsg.sources || [],
+            caseId: targetCase.id,
+            caseStatus: targetCase.status || 'active',
+            stateRevision: Number(targetCase.state_revision ?? 0),
+            persisted: true,
+            idempotentReplay: true
+          }
+        };
+      }
+
+      return null;
     };
 
-    // 5. FASE 2: RECUPERACIÓN Y RECONCILIACIÓN DEL HISTORIAL CONVERSACIONAL (SUPABASE)
-    let effectiveConversation = [...userMessages];
-    if (currentCase?.id && supabaseAdmin) {
+    const initialTurnCheck = await checkTurnIdState(currentCase);
+    if (initialTurnCheck) {
+      return res.status(initialTurnCheck.status).json(initialTurnCheck.body);
+    }
+
+    // Si no hay Supabase configurado (modo prueba aislado sin DB), solo responder sin persistencia
+    if (!currentCase?.id || !supabaseAdmin) {
+      const transientState = buildHydratedStructuredState(null, userName);
+      const data = await generateResponse(userMessages, userName, {
+        status: 'active',
+        structuredState: transientState
+      });
+      return res.json({ ...data, persisted: false });
+    }
+
+    // 5. CICLO DE CONTROL OPTIMISTA DE CONCURRENCIA (SIN TRANSACCIÓN ABIERTA DURANTE LLM)
+    const turnKey = effectiveTurnId || crypto.randomUUID();
+    let attemptCase = currentCase;
+
+    for (let attempt = 0; attempt < MAX_CONCURRENCY_RETRIES; attempt++) {
+      if (attempt > 0) {
+        const { data: freshCase, error: refreshErr } = await supabaseAdmin
+          .from('legal_cases')
+          .select('*')
+          .eq('id', currentCase.id)
+          .single();
+
+        if (refreshErr || !freshCase || freshCase.user_id !== authenticatedUser.id) {
+          return res.status(404).json({
+            error: "No fue posible recargar el expediente tras un conflicto concurrente.",
+            code: "CASE_NOT_FOUND",
+            persisted: false
+          });
+        }
+
+        if (freshCase.status === 'closed') {
+          return res.status(403).json({
+            error: "Este expediente se encuentra formalmente CERRADO.",
+            code: "CASE_CLOSED",
+            caseStatus: "closed",
+            persisted: false
+          });
+        }
+
+        attemptCase = freshCase;
+
+        const retryTurnCheck = await checkTurnIdState(attemptCase);
+        if (retryTurnCheck) {
+          return res.status(retryTurnCheck.status).json(retryTurnCheck.body);
+        }
+      }
+
+      const caseStateReal = normalizeRealJurisdiction(attemptCase?.state_jurisdiction);
+      const caseCityReal = normalizeRealJurisdiction(attemptCase?.city_jurisdiction);
+      const existingStructuredState = buildHydratedStructuredState(attemptCase, userName);
+
+      let effectiveConversation = [...userMessages];
       try {
         const { data: dbMessages } = await supabaseAdmin
           .from('case_messages')
           .select('role, content, sources, created_at')
-          .eq('case_id', currentCase.id)
+          .eq('case_id', attemptCase.id)
           .order('created_at', { ascending: true })
           .limit(60);
 
@@ -1195,191 +1548,278 @@ const chatHandler = async (req: express.Request, res: express.Response) => {
             content: m.content
           }));
 
-          const lastIncoming = userMessages[userMessages.length - 1];
-          const alreadyInDb = dbMessages.some((m: any) => m.role === 'user' && m.content === lastIncoming?.content);
-          if (!alreadyInDb && lastIncoming) {
-            effectiveConversation = [...dbAsClientMessages, lastIncoming];
-          } else {
-            effectiveConversation = dbAsClientMessages;
-          }
-        }
+          const lastDb = dbMessages[dbMessages.length - 1];
+          const alreadyLastInDb =
+            lastMsg &&
+            lastDb?.role === 'user' &&
+            lastDb?.content === lastMsg.content;
 
-        // Persistir mensaje del usuario en case_messages con guardia de idempotencia
-        const lastMsgContent = lastMsg?.content || '';
-        if (lastMsgContent) {
-          const { data: existingLast } = await supabaseAdmin
-            .from('case_messages')
-            .select('role, content')
-            .eq('case_id', currentCase.id)
-            .order('created_at', { ascending: false })
-            .limit(1);
-
-          const isDuplicate = existingLast && existingLast.length > 0 && 
-            existingLast[0].role === 'user' && 
-            existingLast[0].content === lastMsgContent;
-
-          if (!isDuplicate) {
-            const { error: insertUserErr } = await supabaseAdmin
-              .from('case_messages')
-              .insert([{
-                case_id: currentCase.id,
-                user_id: authenticatedUser.id,
-                role: 'user',
-                content: lastMsgContent,
-                created_at: new Date().toISOString()
-              }]);
-
-            if (insertUserErr) {
-              console.error("[case_messages] Error al guardar mensaje de usuario:", insertUserErr.message);
-            }
-          }
+          effectiveConversation = !alreadyLastInDb && lastMsg
+            ? [...dbAsClientMessages, lastMsg]
+            : dbAsClientMessages;
         }
       } catch (historyErr) {
-        console.warn("[case_messages] Advertencia al sincronizar historial:", historyErr);
+        console.warn("[case_messages] Advertencia al leer historial:", historyErr);
       }
+
+      const updatedStructuredState = extractCandidateFacts(effectiveConversation, existingStructuredState);
+
+      const memoryMeta = {
+        caseId: attemptCase.id,
+        userId: authenticatedUser.id,
+        title: attemptCase.title || 'Expediente Jurídico',
+        userRole: authenticatedUser.role
+      };
+
+      const memoryResult = evaluateIncrementalUpdate(
+        updatedStructuredState,
+        effectiveConversation,
+        memoryMeta
+      );
+
+      const finalStructuredState = memoryResult.updatedState;
+      const masterMarkdown = memoryResult.markdownContent;
+
+      const resolvedStateJur =
+        normalizeRealJurisdiction(finalStructuredState.jurisdiction?.state) || caseStateReal;
+      const resolvedCityJur =
+        normalizeRealJurisdiction(finalStructuredState.jurisdiction?.city) || caseCityReal;
+
+      const caseContext = {
+        caseId: attemptCase.id,
+        status: attemptCase.status || 'active',
+        jurisdiction: {
+          state: resolvedStateJur,
+          city: resolvedCityJur
+        },
+        structuredState: finalStructuredState,
+        masterMarkdown: masterMarkdown,
+        identity: {
+          full_name: finalStructuredState.identity?.full_name || userName,
+          address: finalStructuredState.identity?.address
+        }
+      };
+
+      // Llamada a LLM fuera de toda transacción de BD
+      const data = await generateResponse(effectiveConversation, userName, caseContext);
+      debugLog(`AI response generated successfully for ${req.url} (attempt=${attempt + 1}, expectedRev=${attemptCase.state_revision ?? 0})`);
+
+      const assistantReply = data?.choices?.[0]?.message?.content;
+      if (!assistantReply || data?.isTemporaryError) {
+        return res.status(503).json({
+          ...data,
+          persisted: false,
+          error: "Servicio de análisis temporalmente no disponible. El turno no fue guardado parcialmente."
+        });
+      }
+
+      const normalizedSources = normalizeSourcesArray(data.groundingSources);
+      const resolvedVictimName =
+        finalStructuredState.identity?.full_name &&
+        (!attemptCase?.victim_name || attemptCase.victim_name === 'Usuario')
+          ? finalStructuredState.identity.full_name
+          : null;
+
+      // 6. PERSISTENCIA TRANSACCIONAL ATÓMICA CON CONTROL OPTIMISTA (p_expected_revision)
+      const { data: rpcData, error: rpcErr } = await supabaseAdmin.rpc('persist_case_turn_v3', {
+        p_case_id: attemptCase.id,
+        p_user_id: authenticatedUser.id,
+        p_turn_id: turnKey,
+        p_expected_revision: Number(attemptCase.state_revision ?? 0),
+        p_user_content: lastUserContent,
+        p_assistant_content: assistantReply,
+        p_assistant_sources: normalizedSources,
+        p_structured_state: finalStructuredState,
+        p_state_jurisdiction: resolvedStateJur,
+        p_city_jurisdiction: resolvedCityJur,
+        p_victim_name: resolvedVictimName,
+        p_master_markdown: masterMarkdown
+      });
+
+      if (!rpcErr && rpcData) {
+        if (rpcData.idempotent_hit && rpcData.existing_assistant_content) {
+          return res.json({
+            choices: [{
+              message: { role: 'assistant', content: rpcData.existing_assistant_content },
+              finish_reason: 'stop'
+            }],
+            groundingSources: Array.isArray(rpcData.existing_assistant_sources)
+              ? rpcData.existing_assistant_sources
+              : normalizedSources,
+            caseId: attemptCase.id,
+            caseStatus: attemptCase.status || 'active',
+            stateRevision: Number(rpcData.state_revision ?? attemptCase.state_revision ?? 0),
+            persisted: true,
+            idempotentReplay: true,
+            persistenceMode: 'rpc_acid'
+          });
+        }
+
+        return res.json({
+          ...data,
+          caseId: attemptCase.id,
+          caseStatus: attemptCase.status || 'active',
+          stateRevision: Number(rpcData.state_revision ?? Number(attemptCase.state_revision ?? 0) + 1),
+          persisted: true,
+          persistenceMode: 'rpc_acid',
+          version: rpcData.version
+        });
+      }
+
+      if (isMissingSqlV3Error(rpcErr)) {
+        return res.status(503).json({
+          error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql) para persistencia atómica y control optimista de concurrencia.",
+          persisted: false,
+          migrationRequired: true,
+          code: "DB_MIGRATION_V3_REQUIRED"
+        });
+      }
+
+      if (isTurnContentMismatchError(rpcErr)) {
+        return res.status(409).json({
+          error: "Este turnId ya fue registrado con un contenido diferente. Envía la consulta como un mensaje nuevo.",
+          persisted: false,
+          code: "TURN_CONTENT_MISMATCH"
+        });
+      }
+
+      if (isRevisionConflictError(rpcErr)) {
+        debugLog(`[CONCURRENCY] REVISION_CONFLICT detectado para caso ${attemptCase.id} (intento ${attempt + 1}/${MAX_CONCURRENCY_RETRIES})`);
+        if (attempt + 1 < MAX_CONCURRENCY_RETRIES) {
+          continue;
+        }
+        return res.status(409).json({
+          error: "El expediente fue actualizado concurrentemente por otro proceso o dispositivo. Reintenta tu mensaje para sincronizar la versión más reciente.",
+          persisted: false,
+          retryable: true,
+          code: "REVISION_CONFLICT"
+        });
+      }
+
+      console.error("[PERSISTENCE ERROR] persist_case_turn_v3 falló:", rpcErr);
+      return res.status(500).json({
+        error: "No fue posible guardar el turno en la base de datos de forma segura.",
+        persisted: false,
+        code: "PERSISTENCE_FAILED"
+      });
     }
 
-    const updatedStructuredState = extractCandidateFacts(effectiveConversation, existingStructuredState);
-
-    const memoryMeta = {
-      caseId: currentCase?.id || 'transient-case',
-      userId: authenticatedUser.id,
-      title: currentCase?.title || 'Expediente Jurídico',
-      userRole: authenticatedUser.role
-    };
-
-    // Actualización incremental controlada de la memoria viva del caso (Secciones 2, 3, 7)
-    const memoryResult = evaluateIncrementalUpdate(
-      updatedStructuredState,
-      effectiveConversation,
-      memoryMeta
-    );
-
-    const finalStructuredState = memoryResult.updatedState;
-    const masterMarkdown = memoryResult.markdownContent;
-
-    // Context for LLM (Context Builder FASE 3 y Memoria Viva)
-    const caseContext = {
-      caseId: currentCase?.id,
-      status: currentCase?.status || 'active',
-      jurisdiction: {
-        state: currentCase?.state_jurisdiction || finalStructuredState.jurisdiction?.state,
-        city: currentCase?.city_jurisdiction || finalStructuredState.jurisdiction?.city
-      },
-      structuredState: finalStructuredState,
-      masterMarkdown: masterMarkdown,
-      identity: {
-        full_name: finalStructuredState.identity?.full_name || userName,
-        address: finalStructuredState.identity?.address
-      }
-    };
-
-    const data = await generateResponse(effectiveConversation, userName, caseContext);
-    debugLog(`AI response generated successfully for ${req.url}`);
-
-    // Persistir respuesta del asistente en case_messages (siempre que no sea fallo de IA)
-    const assistantReply = data?.choices?.[0]?.message?.content;
-    if (currentCase?.id && supabaseAdmin && assistantReply && !data?.isTemporaryError) {
-      try {
-        const { error: insertBotErr } = await supabaseAdmin
-          .from('case_messages')
-          .insert([{
-            case_id: currentCase.id,
-            user_id: authenticatedUser.id,
-            role: 'assistant',
-            content: assistantReply,
-            sources: data.groundingSources || [],
-            created_at: new Date().toISOString()
-          }]);
-
-        if (insertBotErr) {
-          console.error("[case_messages] Error al guardar respuesta del asistente:", insertBotErr.message);
-        }
-      } catch (botSaveErr) {
-        console.warn("[case_messages] Advertencia al persistir mensaje de bot:", botSaveErr);
-      }
-    }
-
-    // Persistir estado estructurado actualizado y sincronizar EXPEDIENTE_MAESTRO.md en legal_cases y case_vault_documents
-    if (currentCase?.id && supabaseAdmin) {
-      try {
-        const updatePayload: any = {
-          structured_state: finalStructuredState,
-          updated_at: new Date().toISOString()
-        };
-
-        if (finalStructuredState.jurisdiction?.state) {
-          updatePayload.state_jurisdiction = finalStructuredState.jurisdiction.state;
-          if (finalStructuredState.jurisdiction.city) {
-            updatePayload.city_jurisdiction = finalStructuredState.jurisdiction.city;
-          }
-        }
-
-        if (finalStructuredState.identity?.full_name && (!currentCase.victim_name || currentCase.victim_name === 'Usuario')) {
-          updatePayload.victim_name = finalStructuredState.identity.full_name;
-        }
-
-        await supabaseAdmin.from('legal_cases').update(updatePayload).eq('id', currentCase.id);
-
-        // Sincronizar documento EXPEDIENTE_MAESTRO.md en case_vault_documents con verificación post-escritura
-        await persistMasterMemory(supabaseAdmin, memoryMeta, finalStructuredState, masterMarkdown);
-      } catch (saveErr) {
-        console.warn("Aviso al guardar structured_state y memoria maestra:", saveErr);
-      }
-    }
-
-    res.json(data);
+    return res.status(409).json({
+      error: "No fue posible confirmar la escritura concurrente del turno. Reintenta tu consulta.",
+      persisted: false,
+      retryable: true,
+      code: "REVISION_CONFLICT"
+    });
   } catch (error: any) {
     debugLog(`AI Proxy Error at ${req.url}: ${error.message}`);
-    res.status(500).json({ error: error.message || "Internal AI Error" });
+    res.status(500).json({ error: error.message || "Internal AI Error", persisted: false });
   }
 };
 
 app.post("/api/chat", authMiddleware, aiLimiter, chatHandler);
 app.post("/api/v1/chat", authMiddleware, aiLimiter, chatHandler);
+app.post("/api/v1/cases/summary", authMiddleware, aiLimiter, summaryHandler);
 
-// --- CASE CLOSURE, CREATION & STATUS ENDPOINTS (FASE 1.2, 1.3, 1.4, 14) ---
-app.post("/api/v1/cases/new", authMiddleware, async (req, res) => {
+// --- CASE CLOSURE, CREATION, DOCUMENTS & STATUS ENDPOINTS ---
+app.post("/api/v1/cases/ensure", authMiddleware, async (req, res) => {
   try {
-    const userId = (req as any).user?.id;
-    const { title, caseType, stateJurisdiction, cityJurisdiction } = req.body;
+    const user = (req as any).user;
+    const userId = user?.id;
+    const { preferredName } = req.body || {};
 
     if (!userId) {
       return res.status(401).json({ error: "Usuario no autenticado." });
     }
 
-    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-    if (!supabaseUrl || !serviceRoleKey) {
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (!supabaseAdmin) {
       return res.status(500).json({ error: "Supabase no está configurado." });
     }
 
-    const { createClient } = await import("@supabase/supabase-js");
-    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
+    const { data: existingCases, error: fetchErr } = await supabaseAdmin
+      .from('legal_cases')
+      .select('id, user_id, title, case_type, status, state_jurisdiction, city_jurisdiction, structured_state, state_revision, updated_at')
+      .eq('user_id', userId)
+      .order('updated_at', { ascending: false })
+      .limit(1);
 
-    const initialStructuredState = {
-      identity: { full_name: null, address: null, city: cityJurisdiction || null, state: stateJurisdiction || null, postal_code: null },
-      jurisdiction: { country: "México", state: stateJurisdiction || null, city: cityJurisdiction || null, judicial_district: null, authority: null, confirmed: false },
-      participants: [],
-      facts: { confirmed: [], alleged: [], unknown: [], contradictions: [] },
-      evidence: [],
-      dates: [],
-      amounts: [],
-      strategy: { current: null, reason: null, alternatives: [], pending_questions: [] },
-      actions: [],
-      decisions: [],
-      document_state: { current_documents: [], pending_documents: [] }
-    };
+    if (fetchErr) {
+      if (isMissingSqlV3Error(fetchErr)) {
+        return res.status(503).json({
+          error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql).",
+          code: "DB_MIGRATION_V3_REQUIRED",
+          migrationRequired: true
+        });
+      }
+      throw fetchErr;
+    }
+
+    if (existingCases && existingCases.length > 0) {
+      return res.json({ success: true, case: existingCases[0], created: false });
+    }
+
+    const displayName = preferredName || user.user_metadata?.preferred_name || user.email?.split('@')[0] || 'Principal';
+    const { data: newCase, error: insertErr } = await supabaseAdmin
+      .from('legal_cases')
+      .insert([{
+        user_id: userId,
+        title: `Expediente de ${displayName}`,
+        case_type: 'general',
+        status: 'active',
+        state_jurisdiction: 'Por definir',
+        city_jurisdiction: 'Por definir',
+        structured_state: createCanonicalInitialStructuredState(),
+        state_revision: 0,
+        updated_at: new Date().toISOString()
+      }])
+      .select('id, user_id, title, case_type, status, state_jurisdiction, city_jurisdiction, structured_state, state_revision, updated_at')
+      .single();
+
+    if (insertErr) {
+      if (isMissingSqlV3Error(insertErr)) {
+        return res.status(503).json({
+          error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql).",
+          code: "DB_MIGRATION_V3_REQUIRED",
+          migrationRequired: true
+        });
+      }
+      throw insertErr;
+    }
+
+    return res.json({ success: true, case: newCase, created: true });
+  } catch (err: any) {
+    console.error("[ENSURE CASE ERROR]:", err);
+    res.status(500).json({ error: err.message || "Error al asegurar expediente." });
+  }
+});
+
+app.post("/api/v1/cases/new", authMiddleware, async (req, res) => {
+  try {
+    const userId = (req as any).user?.id;
+    const { title, caseType, stateJurisdiction, cityJurisdiction } = req.body || {};
+
+    if (!userId) {
+      return res.status(401).json({ error: "Usuario no autenticado." });
+    }
+
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (!supabaseAdmin) {
+      return res.status(500).json({ error: "Supabase no está configurado." });
+    }
+
+    const cleanState = normalizeRealJurisdiction(stateJurisdiction);
+    const cleanCity = normalizeRealJurisdiction(cityJurisdiction);
+    const initialStructuredState = createCanonicalInitialStructuredState(cleanCity, cleanState);
 
     const newCasePayload: any = {
       user_id: userId,
       title: title || 'Nuevo Expediente Legal',
       case_type: caseType || 'general',
       status: 'active',
-      state_jurisdiction: stateJurisdiction || 'Nacional / México',
-      city_jurisdiction: cityJurisdiction || 'Por definir',
+      state_jurisdiction: cleanState || 'Por definir',
+      city_jurisdiction: cleanCity || 'Por definir',
       structured_state: initialStructuredState,
+      state_revision: 0,
       updated_at: new Date().toISOString()
     };
 
@@ -1390,23 +1830,14 @@ app.post("/api/v1/cases/new", authMiddleware, async (req, res) => {
       .single();
 
     if (insertErr) {
-      // Fallback si la columna structured_state no está presente aún
-      const { data: fbCase, error: fbErr } = await supabaseAdmin
-        .from('legal_cases')
-        .insert([{
-          user_id: userId,
-          title: title || 'Nuevo Expediente Legal',
-          case_type: caseType || 'general',
-          status: 'active',
-          state_jurisdiction: stateJurisdiction || 'Nacional / México',
-          city_jurisdiction: cityJurisdiction || 'Por definir',
-          updated_at: new Date().toISOString()
-        }])
-        .select()
-        .single();
-
-      if (fbErr) throw fbErr;
-      return res.json({ success: true, case: fbCase });
+      if (isMissingSqlV3Error(insertErr)) {
+        return res.status(503).json({
+          error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql).",
+          code: "DB_MIGRATION_V3_REQUIRED",
+          migrationRequired: true
+        });
+      }
+      throw insertErr;
     }
 
     console.log(`[NEW CASE] Nuevo caso creado con éxito: ${newCase.id} para usuario ${userId}`);
@@ -1420,43 +1851,85 @@ app.post("/api/v1/cases/new", authMiddleware, async (req, res) => {
 app.post("/api/v1/cases/close", authMiddleware, async (req, res) => {
   try {
     const userId = (req as any).user?.id;
-    const { caseId } = req.body;
+    const { caseId, expectedRevision } = req.body || {};
 
     if (!userId) {
       return res.status(401).json({ error: "Usuario no autenticado." });
     }
 
-    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-    if (!supabaseUrl || !serviceRoleKey) {
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (!supabaseAdmin) {
       return res.status(500).json({ error: "Supabase no está configurado." });
     }
 
-    const { createClient } = await import("@supabase/supabase-js");
-    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
+    const hasClientRevision = typeof expectedRevision === 'number' && Number.isFinite(expectedRevision);
+    const maxAttempts = hasClientRevision ? 1 : MAX_CONCURRENCY_RETRIES;
 
-    let query = supabaseAdmin.from('legal_cases').update({
-      status: 'closed',
-      closed_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    }).eq('user_id', userId);
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const ownedRes = await resolveOwnedCase(supabaseAdmin, userId, caseId);
+      if (!ownedRes.caseRecord) {
+        return res.status(ownedRes.status || 404).json({
+          error: ownedRes.error,
+          code: ownedRes.code
+        });
+      }
 
-    if (caseId) {
-      query = query.eq('id', caseId);
+      const currentCase = ownedRes.caseRecord;
+      if (currentCase.status === 'closed') {
+        return res.json({
+          success: true,
+          caseId: currentCase.id,
+          status: 'closed',
+          closed_at: currentCase.closed_at || null,
+          stateRevision: Number(currentCase.state_revision ?? 0)
+        });
+      }
+
+      const nowIso = new Date().toISOString();
+      const targetRev = hasClientRevision ? expectedRevision : Number(currentCase.state_revision ?? 0);
+
+      const { data: rpcData, error: rpcErr } = await supabaseAdmin.rpc('persist_case_state_update_v3', {
+        p_case_id: currentCase.id,
+        p_user_id: userId,
+        p_expected_revision: targetRev,
+        p_structured_state: null,
+        p_state_jurisdiction: null,
+        p_city_jurisdiction: null,
+        p_victim_name: null,
+        p_target_status: 'closed',
+        p_closed_at: nowIso,
+        p_master_markdown: null
+      });
+
+      if (!rpcErr && rpcData) {
+        console.log(`[CASE CLOSURE] Caso ${currentCase.id} cerrado formalmente en Supabase para user: ${userId}`);
+        return res.json({
+          success: true,
+          caseId: currentCase.id,
+          status: 'closed',
+          closed_at: rpcData.closed_at || nowIso,
+          stateRevision: Number(rpcData.state_revision ?? targetRev + 1)
+        });
+      }
+
+      if (isMissingSqlV3Error(rpcErr)) {
+        return res.status(503).json({
+          error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql).",
+          code: "DB_MIGRATION_V3_REQUIRED",
+          migrationRequired: true
+        });
+      }
+
+      if (isRevisionConflictError(rpcErr)) {
+        if (attempt + 1 < maxAttempts) continue;
+        return res.status(409).json({
+          error: "El expediente fue modificado concurrentemente antes de cerrarlo. Recarga e intenta nuevamente.",
+          code: "REVISION_CONFLICT"
+        });
+      }
+
+      throw rpcErr;
     }
-
-    const { error: updateError } = await query;
-    if (updateError) {
-      // Fallback si la columna closed_at no ha sido migrada aún
-      await supabaseAdmin.from('legal_cases').update({
-        status: 'closed',
-        updated_at: new Date().toISOString()
-      }).eq('user_id', userId);
-    }
-
-    console.log(`[CASE CLOSURE] Caso cerrado formalmente en Supabase para user: ${userId}`);
-    res.json({ success: true, status: 'closed', closed_at: new Date().toISOString() });
   } catch (err: any) {
     console.error("[CASE CLOSURE ERROR]:", err);
     res.status(500).json({ error: err.message || "Error al cerrar caso en base de datos." });
@@ -1466,39 +1939,52 @@ app.post("/api/v1/cases/close", authMiddleware, async (req, res) => {
 app.get("/api/v1/cases/status", authMiddleware, async (req, res) => {
   try {
     const userId = (req as any).user?.id;
-    const caseId = req.query.caseId as string;
+    const caseId = req.query.caseId as string | undefined;
 
     if (!userId) {
       return res.status(401).json({ error: "Usuario no autenticado." });
     }
 
-    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-    if (!supabaseUrl || !serviceRoleKey) {
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (!supabaseAdmin) {
       return res.status(500).json({ error: "Supabase no está configurado." });
     }
 
-    const { createClient } = await import("@supabase/supabase-js");
-    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
-
-    let query = supabaseAdmin.from('legal_cases').select('*').eq('user_id', userId);
     if (caseId) {
-      query = query.eq('id', caseId);
+      const ownedRes = await resolveOwnedCase(supabaseAdmin, userId, caseId);
+      if (!ownedRes.caseRecord) {
+        return res.status(ownedRes.status || 404).json({
+          error: ownedRes.error,
+          code: ownedRes.code
+        });
+      }
+      const currentCase = ownedRes.caseRecord;
+      return res.json({
+        caseId: currentCase.id,
+        status: currentCase.status || 'active',
+        isClosed: currentCase.status === 'closed',
+        closedAt: currentCase.closed_at || null,
+        stateRevision: Number(currentCase.state_revision ?? 0),
+        structuredState: currentCase.structured_state || null,
+        jurisdiction: {
+          state: currentCase.state_jurisdiction,
+          city: currentCase.city_jurisdiction
+        }
+      });
     }
 
-    const { data: cases, error } = await query.order('updated_at', { ascending: false }).limit(1);
-
-    if (error || !cases || cases.length === 0) {
-      return res.json({ status: 'active', isClosed: false });
+    const ownedRes = await resolveOwnedCase(supabaseAdmin, userId, null);
+    if (!ownedRes.caseRecord) {
+      return res.json({ status: 'active', isClosed: false, stateRevision: 0 });
     }
 
-    const currentCase = cases[0];
+    const currentCase = ownedRes.caseRecord;
     res.json({
       caseId: currentCase.id,
       status: currentCase.status || 'active',
       isClosed: currentCase.status === 'closed',
       closedAt: currentCase.closed_at || null,
+      stateRevision: Number(currentCase.state_revision ?? 0),
       structuredState: currentCase.structured_state || null,
       jurisdiction: {
         state: currentCase.state_jurisdiction,
@@ -1514,34 +2000,29 @@ app.get("/api/v1/cases/status", authMiddleware, async (req, res) => {
 app.post("/api/v1/cases/preview-update", authMiddleware, async (req, res) => {
   try {
     const userId = (req as any).user?.id;
-    const { caseId, updates } = req.body;
+    const { caseId, updates } = req.body || {};
 
     if (!userId) {
       return res.status(401).json({ error: "Usuario no autenticado." });
     }
 
-    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-    if (!supabaseUrl || !serviceRoleKey) {
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (!supabaseAdmin) {
       return res.status(500).json({ error: "Supabase no está configurado." });
     }
 
-    const { createClient } = await import("@supabase/supabase-js");
-    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
-
-    let query = supabaseAdmin.from('legal_cases').select('*').eq('user_id', userId);
-    if (caseId) query = query.eq('id', caseId);
-    const { data: cases, error } = await query.order('updated_at', { ascending: false }).limit(1);
-
-    if (error || !cases || cases.length === 0) {
-      return res.status(404).json({ error: "Expediente no encontrado para este usuario.", can_update: false });
+    const ownedRes = await resolveOwnedCase(supabaseAdmin, userId, caseId);
+    if (!ownedRes.caseRecord) {
+      return res.status(ownedRes.status || 404).json({
+        error: ownedRes.error,
+        code: ownedRes.code,
+        can_update: false
+      });
     }
 
-    const currentCase = cases[0];
+    const currentCase = ownedRes.caseRecord;
     const currentState = currentCase.structured_state || {};
-    
-    // Calcular mantenido, corregido y pendiente sin escribir en base de datos
+
     const maintained: Record<string, any> = {};
     const corrected: Array<{ field: string; previous_value: any; proposed_value: any }> = [];
 
@@ -1573,7 +2054,8 @@ app.post("/api/v1/cases/preview-update", authMiddleware, async (req, res) => {
     res.json({
       success: true,
       caseId: currentCase.id,
-      can_update: true,
+      stateRevision: Number(currentCase.state_revision ?? 0),
+      can_update: currentCase.status !== 'closed',
       preview: {
         maintained,
         corrected,
@@ -1586,100 +2068,135 @@ app.post("/api/v1/cases/preview-update", authMiddleware, async (req, res) => {
   }
 });
 
-// TEST11 AUDIT: Actualización autorizada con consentimiento expreso y trazabilidad (Regla 14 & Criterios 7, 8)
+// TEST11 AUDIT: Actualización autorizada con consentimiento expreso, trazabilidad y control optimista
 app.post("/api/v1/cases/confirm-update", authMiddleware, async (req, res) => {
   try {
     const userId = (req as any).user?.id;
-    const { caseId, updates, userConfirmed } = req.body;
+    const { caseId, updates, userConfirmed, expectedRevision } = req.body || {};
 
     if (!userId) {
       return res.status(401).json({ error: "Usuario no autenticado." });
     }
 
     if (!userConfirmed) {
-      return res.status(400).json({ 
+      return res.status(400).json({
         error: "Se requiere autorización expresa del usuario antes de aplicar cambios al expediente.",
         code: "USER_CONSENT_REQUIRED"
       });
     }
 
-    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-    if (!supabaseUrl || !serviceRoleKey) {
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (!supabaseAdmin) {
       return res.status(500).json({ error: "Supabase no está configurado." });
     }
 
-    const { createClient } = await import("@supabase/supabase-js");
-    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
+    const hasClientRevision = typeof expectedRevision === 'number' && Number.isFinite(expectedRevision);
+    const maxAttempts = hasClientRevision ? 1 : MAX_CONCURRENCY_RETRIES;
 
-    let query = supabaseAdmin.from('legal_cases').select('*').eq('user_id', userId);
-    if (caseId) query = query.eq('id', caseId);
-    const { data: cases, error } = await query.order('updated_at', { ascending: false }).limit(1);
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const ownedRes = await resolveOwnedCase(supabaseAdmin, userId, caseId);
+      if (!ownedRes.caseRecord) {
+        return res.status(ownedRes.status || 404).json({
+          error: ownedRes.error,
+          code: ownedRes.code
+        });
+      }
 
-    if (error || !cases || cases.length === 0) {
-      return res.status(404).json({ error: "Expediente no encontrado para este usuario." });
-    }
+      const currentCase = ownedRes.caseRecord;
+      if (currentCase.status === 'closed') {
+        return res.status(403).json({
+          error: "El expediente está cerrado y no admite modificaciones.",
+          code: "CASE_CLOSED"
+        });
+      }
 
-    const currentCase = cases[0];
-    const currentState = currentCase.structured_state || {};
-    const correctionsHistory = Array.isArray(currentState.corrections_history) ? [...currentState.corrections_history] : [];
-    const now = new Date().toISOString();
+      const currentState = currentCase.structured_state || {};
+      const correctionsHistory = Array.isArray(currentState.corrections_history) ? [...currentState.corrections_history] : [];
+      const now = new Date().toISOString();
 
-    if (updates && typeof updates === 'object') {
-      for (const [key, val] of Object.entries(updates)) {
-        const prevVal = currentState[key];
-        if (JSON.stringify(prevVal) !== JSON.stringify(val)) {
-          correctionsHistory.push({
-            field: key,
-            previous_value: prevVal !== undefined ? prevVal : null,
-            new_value: val,
-            timestamp: now,
-            reason: "Actualización formal con consentimiento del usuario"
-          });
+      if (updates && typeof updates === 'object') {
+        for (const [key, val] of Object.entries(updates)) {
+          const prevVal = currentState[key];
+          if (JSON.stringify(prevVal) !== JSON.stringify(val)) {
+            correctionsHistory.push({
+              field: key,
+              previous_value: prevVal !== undefined ? prevVal : null,
+              new_value: val,
+              timestamp: now,
+              reason: "Actualización formal con consentimiento del usuario"
+            });
+          }
         }
       }
-    }
 
-    const updatedState = {
-      ...currentState,
-      ...(updates || {}),
-      corrections_history: correctionsHistory
-    };
+      const updatedState = {
+        ...currentState,
+        ...(updates || {}),
+        corrections_history: correctionsHistory
+      };
 
-    updatedState.readiness = evaluateInformationSufficiency(updatedState, currentCase.case_type || 'alimentos');
+      updatedState.readiness = evaluateInformationSufficiency(updatedState, currentCase.case_type || 'alimentos');
 
-    const updatePayload: any = {
-      structured_state: updatedState,
-      updated_at: now
-    };
+      const resolvedVictim =
+        updatedState.identity?.full_name && (!currentCase.victim_name || currentCase.victim_name === 'Usuario')
+          ? updatedState.identity.full_name
+          : null;
 
-    if (updatedState.identity?.full_name && (!currentCase.victim_name || currentCase.victim_name === 'Usuario')) {
-      updatePayload.victim_name = updatedState.identity.full_name;
-    }
-    if (updatedState.jurisdiction?.state && (!currentCase.state_jurisdiction || currentCase.state_jurisdiction.includes('Por definir'))) {
-      updatePayload.state_jurisdiction = updatedState.jurisdiction.state;
-      if (updatedState.jurisdiction.city) {
-        updatePayload.city_jurisdiction = updatedState.jurisdiction.city;
+      const newRealState = normalizeRealJurisdiction(updatedState.jurisdiction?.state);
+      const existingRealState = normalizeRealJurisdiction(currentCase.state_jurisdiction);
+      const resolvedStateJur = newRealState && !existingRealState ? newRealState : null;
+      const resolvedCityJur =
+        resolvedStateJur
+          ? normalizeRealJurisdiction(updatedState.jurisdiction?.city)
+          : null;
+
+      const meta = { caseId: currentCase.id, userId, title: currentCase.title };
+      const rebuiltMarkdown = reconstructMarkdownFromState(updatedState, meta);
+      const targetRev = hasClientRevision ? expectedRevision : Number(currentCase.state_revision ?? 0);
+
+      const { data: rpcData, error: rpcErr } = await supabaseAdmin.rpc('persist_case_state_update_v3', {
+        p_case_id: currentCase.id,
+        p_user_id: userId,
+        p_expected_revision: targetRev,
+        p_structured_state: updatedState,
+        p_state_jurisdiction: resolvedStateJur,
+        p_city_jurisdiction: resolvedCityJur,
+        p_victim_name: resolvedVictim,
+        p_target_status: null,
+        p_closed_at: null,
+        p_master_markdown: rebuiltMarkdown
+      });
+
+      if (!rpcErr && rpcData) {
+        return res.json({
+          success: true,
+          caseId: currentCase.id,
+          verified: true,
+          stateRevision: Number(rpcData.state_revision ?? targetRev + 1),
+          version: rpcData.version,
+          structured_state: rpcData.structured_state || updatedState,
+          corrections_history: correctionsHistory
+        });
       }
+
+      if (isMissingSqlV3Error(rpcErr)) {
+        return res.status(503).json({
+          error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql).",
+          code: "DB_MIGRATION_V3_REQUIRED",
+          migrationRequired: true
+        });
+      }
+
+      if (isRevisionConflictError(rpcErr)) {
+        if (attempt + 1 < maxAttempts) continue;
+        return res.status(409).json({
+          error: "El expediente fue modificado concurrentemente durante la actualización. Vuelve a confirmar sobre la revisión actual.",
+          code: "REVISION_CONFLICT"
+        });
+      }
+
+      throw rpcErr;
     }
-
-    const { data: savedCase, error: updateErr } = await supabaseAdmin
-      .from('legal_cases')
-      .update(updatePayload)
-      .eq('id', currentCase.id)
-      .select()
-      .single();
-
-    if (updateErr) throw updateErr;
-
-    res.json({
-      success: true,
-      caseId: currentCase.id,
-      verified: true,
-      structured_state: savedCase.structured_state,
-      corrections_history: correctionsHistory
-    });
   } catch (err: any) {
     res.status(500).json({ error: err.message || "Error al actualizar expediente." });
   }
@@ -1689,37 +2206,33 @@ app.post("/api/v1/cases/confirm-update", authMiddleware, async (req, res) => {
 app.get("/api/v1/cases/readiness", authMiddleware, async (req, res) => {
   try {
     const userId = (req as any).user?.id;
-    const caseId = req.query.caseId as string;
+    const caseId = req.query.caseId as string | undefined;
 
     if (!userId) {
       return res.status(401).json({ error: "Usuario no autenticado." });
     }
 
-    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-    if (!supabaseUrl || !serviceRoleKey) {
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (!supabaseAdmin) {
       return res.status(500).json({ error: "Supabase no está configurado." });
     }
 
-    const { createClient } = await import("@supabase/supabase-js");
-    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
-
-    let query = supabaseAdmin.from('legal_cases').select('*').eq('user_id', userId);
-    if (caseId) query = query.eq('id', caseId);
-    const { data: cases, error } = await query.order('updated_at', { ascending: false }).limit(1);
-
-    if (error || !cases || cases.length === 0) {
-      return res.status(404).json({ error: "Expediente no encontrado." });
+    const ownedRes = await resolveOwnedCase(supabaseAdmin, userId, caseId);
+    if (!ownedRes.caseRecord) {
+      return res.status(ownedRes.status || 404).json({
+        error: ownedRes.error,
+        code: ownedRes.code
+      });
     }
 
-    const currentCase = cases[0];
+    const currentCase = ownedRes.caseRecord;
     const structuredState = currentCase.structured_state || {};
     const comprehensive = evaluateComprehensiveSufficiency(structuredState);
     const legacy = evaluateInformationSufficiency(structuredState, currentCase.case_type || 'alimentos');
 
     res.json({
       caseId: currentCase.id,
+      stateRevision: Number(currentCase.state_revision ?? 0),
       readiness: {
         ...legacy,
         ...comprehensive
@@ -1730,90 +2243,273 @@ app.get("/api/v1/cases/readiness", authMiddleware, async (req, res) => {
   }
 });
 
-// MOTOR DE CONTRADICCIONES: Protocolo de resolución neutral con trazabilidad (Sección 6)
+// MOTOR DE CONTRADICCIONES: Protocolo de resolución neutral con trazabilidad y control optimista
 app.post("/api/v1/cases/resolve-contradiction", authMiddleware, async (req, res) => {
   try {
     const userId = (req as any).user?.id;
-    const { caseId, contradictionId, userClarification, justificationReason } = req.body;
+    const { caseId, contradictionId, userClarification, justificationReason, expectedRevision } = req.body || {};
 
     if (!userId || !contradictionId || !userClarification) {
-      return res.status(400).json({ error: "caseId, contradictionId y userClarification son requeridos." });
+      return res.status(400).json({ error: "contradictionId y userClarification son requeridos." });
     }
 
-    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-    if (!supabaseUrl || !serviceRoleKey) {
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (!supabaseAdmin) {
       return res.status(500).json({ error: "Supabase no está configurado." });
     }
 
-    const { createClient } = await import("@supabase/supabase-js");
-    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
+    const hasClientRevision = typeof expectedRevision === 'number' && Number.isFinite(expectedRevision);
+    const maxAttempts = hasClientRevision ? 1 : MAX_CONCURRENCY_RETRIES;
 
-    let query = supabaseAdmin.from('legal_cases').select('*').eq('user_id', userId);
-    if (caseId) query = query.eq('id', caseId);
-    const { data: cases, error } = await query.order('updated_at', { ascending: false }).limit(1);
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const ownedRes = await resolveOwnedCase(supabaseAdmin, userId, caseId);
+      if (!ownedRes.caseRecord) {
+        return res.status(ownedRes.status || 404).json({
+          error: ownedRes.error,
+          code: ownedRes.code
+        });
+      }
 
-    if (error || !cases || cases.length === 0) {
-      return res.status(404).json({ error: "Expediente no encontrado para este usuario." });
+      const currentCase = ownedRes.caseRecord;
+      if (currentCase.status === 'closed') {
+        return res.status(403).json({
+          error: "El expediente está cerrado y no admite modificaciones.",
+          code: "CASE_CLOSED"
+        });
+      }
+
+      const structuredState = currentCase.structured_state || {};
+      const contradictions = structuredState.contradictions_detected || [];
+
+      const { updatedList, resolved } = resolveContradictionProtocol(
+        contradictions,
+        contradictionId,
+        userClarification,
+        justificationReason || "Aclaración aportada voluntariamente por el usuario"
+      );
+
+      if (!resolved) {
+        return res.status(404).json({ error: "Contradicción no encontrada en el expediente." });
+      }
+
+      const correctionsHistory = Array.isArray(structuredState.corrections_history) ? [...structuredState.corrections_history] : [];
+      correctionsHistory.push({
+        field: `contradiction:${contradictionId}`,
+        previous_value: 'DETECTADA',
+        new_value: 'RESUELTA_JUSTIFICADA',
+        timestamp: new Date().toISOString(),
+        reason: userClarification
+      });
+
+      const updatedState = {
+        ...structuredState,
+        contradictions_detected: updatedList,
+        corrections_history: correctionsHistory,
+        facts: {
+          ...(structuredState.facts || {}),
+          contradictions: updatedList
+            .filter((c: any) => c.status === 'DETECTADA')
+            .map((c: any) => `[${c.severity}] ${c.description}`)
+        }
+      };
+
+      const meta = { caseId: currentCase.id, userId, title: currentCase.title };
+      const rebuiltMarkdown = reconstructMarkdownFromState(updatedState, meta);
+      const targetRev = hasClientRevision ? expectedRevision : Number(currentCase.state_revision ?? 0);
+
+      const { data: rpcData, error: rpcErr } = await supabaseAdmin.rpc('persist_case_state_update_v3', {
+        p_case_id: currentCase.id,
+        p_user_id: userId,
+        p_expected_revision: targetRev,
+        p_structured_state: updatedState,
+        p_state_jurisdiction: null,
+        p_city_jurisdiction: null,
+        p_victim_name: null,
+        p_target_status: null,
+        p_closed_at: null,
+        p_master_markdown: rebuiltMarkdown
+      });
+
+      if (!rpcErr && rpcData) {
+        const persistedState = rpcData.structured_state || updatedState;
+        return res.json({
+          success: true,
+          caseId: currentCase.id,
+          resolved: true,
+          stateRevision: Number(rpcData.state_revision ?? targetRev + 1),
+          version: rpcData.version,
+          contradictions_detected: persistedState.contradictions_detected
+        });
+      }
+
+      if (isMissingSqlV3Error(rpcErr)) {
+        return res.status(503).json({
+          error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql).",
+          code: "DB_MIGRATION_V3_REQUIRED",
+          migrationRequired: true
+        });
+      }
+
+      if (isRevisionConflictError(rpcErr)) {
+        if (attempt + 1 < maxAttempts) continue;
+        return res.status(409).json({
+          error: "El expediente fue modificado concurrentemente al resolver la contradicción.",
+          code: "REVISION_CONFLICT"
+        });
+      }
+
+      throw rpcErr;
+    }
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PERSISTENCIA AUTENTICADA DE DOCUMENTOS GENERADOS POR JUSTINO (BÓVEDA CON TRAZABILIDAD)
+app.post("/api/v1/cases/:id/documents", authMiddleware, async (req: any, res) => {
+  try {
+    const caseId = req.params.id;
+    const userId = req.user?.id;
+    const { title, content, type, location, url, path: storagePath } = req.body || {};
+
+    if (!userId) {
+      return res.status(401).json({ error: "Usuario no autenticado." });
     }
 
-    const currentCase = cases[0];
+    if (!title || typeof title !== 'string' || !content || typeof content !== 'string') {
+      return res.status(400).json({ error: "Título y contenido del documento son obligatorios." });
+    }
+
+    const normalizedTitle = title.trim();
+    if (normalizedTitle.toUpperCase() === 'EXPEDIENTE_MAESTRO.MD') {
+      return res.status(403).json({
+        error: "EXPEDIENTE_MAESTRO.md es administrado exclusivamente por el motor transaccional.",
+        code: "RESERVED_SYSTEM_DOCUMENT"
+      });
+    }
+
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (!supabaseAdmin) {
+      return res.status(500).json({ error: "Supabase no está configurado." });
+    }
+
+    const ownedRes = await resolveOwnedCase(supabaseAdmin, userId, caseId);
+    if (!ownedRes.caseRecord) {
+      return res.status(ownedRes.status || 404).json({
+        error: ownedRes.error,
+        code: ownedRes.code
+      });
+    }
+
+    const currentCase = ownedRes.caseRecord;
+    if (currentCase.status === 'closed') {
+      return res.status(403).json({
+        error: "El expediente está cerrado y no permite generar nuevos documentos.",
+        code: "CASE_CLOSED"
+      });
+    }
+
     const structuredState = currentCase.structured_state || {};
-    const contradictions = structuredState.contradictions_detected || [];
-
-    const { updatedList, resolved } = resolveContradictionProtocol(
-      contradictions,
-      contradictionId,
-      userClarification,
-      justificationReason || "Aclaración aportada voluntariamente por el usuario"
-    );
-
-    if (!resolved) {
-      return res.status(404).json({ error: "Contradicción no encontrada en el expediente." });
-    }
-
-    // Actualizar historial y estado
-    const correctionsHistory = Array.isArray(structuredState.corrections_history) ? [...structuredState.corrections_history] : [];
-    correctionsHistory.push({
-      field: `contradiction:${contradictionId}`,
-      previous_value: 'DETECTADA',
-      new_value: 'RESUELTA_JUSTIFICADA',
-      timestamp: new Date().toISOString(),
-      reason: userClarification
+    const docValidation = validateDocumentContent(content, normalizedTitle, {
+      expectedJurisdiction: {
+        state: normalizeRealJurisdiction(currentCase.state_jurisdiction) || normalizeRealJurisdiction(structuredState.jurisdiction?.state),
+        city: normalizeRealJurisdiction(currentCase.city_jurisdiction) || normalizeRealJurisdiction(structuredState.jurisdiction?.city)
+      },
+      expectedIdentity: {
+        full_name: structuredState.identity?.full_name || currentCase.victim_name
+      },
+      structuredState
     });
 
-    const updatedState = {
-      ...structuredState,
-      contradictions_detected: updatedList,
-      corrections_history: correctionsHistory
+    if (!docValidation.isValid) {
+      return res.status(422).json({
+        error: docValidation.reason || "El documento generado no pasó la validación forense anti-placeholders.",
+        missingFields: docValidation.missingFields,
+        code: "DOCUMENT_VALIDATION_FAILED"
+      });
+    }
+
+    // Buscar última revisión vigente en este expediente para versionado e inmutabilidad
+    const { data: existingDocs, error: lookupErr } = await supabaseAdmin
+      .from('case_vault_documents')
+      .select('id, version, status, is_latest')
+      .eq('case_id', caseId)
+      .eq('title', normalizedTitle)
+      .order('version', { ascending: false })
+      .order('created_at', { ascending: false })
+      .limit(1);
+
+    if (lookupErr) {
+      if (isMissingSqlV3Error(lookupErr)) {
+        return res.status(503).json({
+          error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql).",
+          code: "DB_MIGRATION_V3_REQUIRED",
+          migrationRequired: true
+        });
+      }
+      throw lookupErr;
+    }
+
+    const prevDoc = existingDocs && existingDocs.length > 0 ? existingDocs[0] : null;
+    const nextVersion = prevDoc ? Number(prevDoc.version || 1) + 1 : 1;
+    const nowIso = new Date().toISOString();
+
+    if (prevDoc?.id && prevDoc.status !== 'superseded') {
+      const { error: supErr } = await supabaseAdmin
+        .from('case_vault_documents')
+        .update({
+          is_latest: false,
+          status: 'superseded',
+          updated_at: nowIso
+        })
+        .eq('id', prevDoc.id);
+
+      if (supErr) throw supErr;
+    }
+
+    const insertPayload = {
+      case_id: caseId,
+      user_id: userId,
+      title: normalizedTitle,
+      legal_content: content,
+      physical_address: typeof location === 'string' ? location.trim() : '',
+      requirements: [`version:${nextVersion}`, 'status:current', 'origin:generated'],
+      type: typeof type === 'string' && type.trim() ? type.trim() : 'Solicitud Legal',
+      path: typeof storagePath === 'string' && storagePath.trim() ? storagePath.trim() : null,
+      url: typeof url === 'string' && url.trim() ? url.trim() : null,
+      origin: 'generated',
+      version: nextVersion,
+      is_latest: true,
+      status: 'current',
+      supersedes_document_id: prevDoc?.id || null,
+      created_at: nowIso,
+      updated_at: nowIso
     };
 
-    // Actualizar hechos de contradicciones abiertas
-    updatedState.facts.contradictions = updatedList
-      .filter((c: any) => c.status === 'DETECTADA')
-      .map((c: any) => `[${c.severity}] ${c.description}`);
-
-    const { data: savedCase, error: updateErr } = await supabaseAdmin
-      .from('legal_cases')
-      .update({
-        structured_state: updatedState,
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', currentCase.id)
+    const { data: insertedDoc, error: insErr } = await supabaseAdmin
+      .from('case_vault_documents')
+      .insert([insertPayload])
       .select()
       .single();
 
-    if (updateErr) throw updateErr;
+    if (insErr) {
+      if (isMissingSqlV3Error(insErr)) {
+        return res.status(503).json({
+          error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql).",
+          code: "DB_MIGRATION_V3_REQUIRED",
+          migrationRequired: true
+        });
+      }
+      throw insErr;
+    }
 
-    res.json({
+    return res.json({
       success: true,
-      caseId: currentCase.id,
-      resolved: true,
-      contradictions_detected: savedCase.structured_state.contradictions_detected
+      document: insertedDoc
     });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error("[GENERATED DOC PERSISTENCE ERROR]:", err);
+    res.status(500).json({ error: err.message || "Error al archivar documento generado en la Bóveda." });
   }
 });
 
@@ -1843,19 +2539,14 @@ app.get("/api/v1/cases/:id/master-memory", authMiddleware, async (req: any, res)
     const caseId = req.params.id;
     const userId = req.user.id;
 
-    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || '';
-
-    if (!supabaseUrl || !serviceRoleKey) {
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (!supabaseAdmin) {
       return res.status(500).json({ error: "Configuración de Supabase no disponible." });
     }
 
-    const { createClient } = await import("@supabase/supabase-js");
-    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
-
     const { data: legalCase, error: caseErr } = await supabaseAdmin
       .from('legal_cases')
-      .select('id, user_id, title, status, structured_state, updated_at')
+      .select('id, user_id, title, status, structured_state, state_revision, updated_at')
       .eq('id', caseId)
       .single();
 
@@ -1863,7 +2554,7 @@ app.get("/api/v1/cases/:id/master-memory", authMiddleware, async (req: any, res)
       return res.status(404).json({ error: "Expediente no encontrado." });
     }
 
-    // Aislamiento estricto de usuario (Sección 7)
+    // Aislamiento estricto de usuario
     if (legalCase.user_id !== userId) {
       return res.status(403).json({
         error: "Acceso denegado: no eres el propietario de este expediente.",
@@ -1885,7 +2576,8 @@ app.get("/api/v1/cases/:id/master-memory", authMiddleware, async (req: any, res)
     res.json({
       success: true,
       case_id: caseId,
-      version: state.master_markdown?.version || 1,
+      stateRevision: Number(legalCase.state_revision ?? 0),
+      version: state.master_markdown?.version || state.master_markdown_version || 1,
       last_updated_at: state.master_markdown?.last_updated_at || legalCase.updated_at,
       content_hash: state.master_markdown?.content_hash || computeContentHash(markdown),
       markdown_content: markdown,
@@ -1898,58 +2590,56 @@ app.get("/api/v1/cases/:id/master-memory", authMiddleware, async (req: any, res)
   }
 });
 
-// RECONSTRUCCIÓN DETERMINÍSTICA DE EXPEDIENTE_MAESTRO.MD DESDE LA FUENTE DE VERDAD (Sección 7 y 10)
+// RECONSTRUCCIÓN DETERMINÍSTICA DE EXPEDIENTE_MAESTRO.MD DESDE LA FUENTE DE VERDAD
 app.post("/api/v1/cases/:id/master-memory/rebuild", authMiddleware, async (req: any, res) => {
   try {
     const caseId = req.params.id;
     const userId = req.user.id;
+    const { expectedRevision } = req.body || {};
 
-    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || '';
-
-    if (!supabaseUrl || !serviceRoleKey) {
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (!supabaseAdmin) {
       return res.status(500).json({ error: "Configuración de Supabase no disponible." });
     }
 
-    const { createClient } = await import("@supabase/supabase-js");
-    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
+    const hasClientRevision = typeof expectedRevision === 'number' && Number.isFinite(expectedRevision);
+    const maxAttempts = hasClientRevision ? 1 : MAX_CONCURRENCY_RETRIES;
 
-    const { data: legalCase, error: caseErr } = await supabaseAdmin
-      .from('legal_cases')
-      .select('id, user_id, title, structured_state')
-      .eq('id', caseId)
-      .single();
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const ownedRes = await resolveOwnedCase(supabaseAdmin, userId, caseId);
+      if (!ownedRes.caseRecord) {
+        return res.status(ownedRes.status || 404).json({
+          error: ownedRes.error,
+          code: ownedRes.code
+        });
+      }
 
-    if (caseErr || !legalCase) {
-      return res.status(404).json({ error: "Expediente no encontrado." });
-    }
+      const legalCase = ownedRes.caseRecord;
+      if (legalCase.status === 'closed') {
+        return res.status(403).json({
+          error: "El expediente está cerrado y no permite reconstruir o modificar el documento maestro.",
+          code: "CASE_CLOSED"
+        });
+      }
 
-    if (legalCase.user_id !== userId) {
-      return res.status(403).json({
-        error: "Acceso denegado: no eres el propietario de este expediente.",
-        code: "FORBIDDEN"
-      });
-    }
+      const state = legalCase.structured_state || {};
+      const meta = { caseId, userId, title: legalCase.title };
+      const reconstructedMarkdown = reconstructMarkdownFromState(state, meta);
+      const nextVersionCandidate = (state.master_markdown?.version || state.master_markdown_version || 1) + 1;
 
-    const state = legalCase.structured_state || {};
-    const meta = { caseId, userId, title: legalCase.title };
-    const reconstructedMarkdown = reconstructMarkdownFromState(state, meta);
-
-    const persistRes = await persistMasterMemory(
-      supabaseAdmin,
-      meta,
-      {
+      const updatedState = {
         ...state,
+        master_markdown_version: nextVersionCandidate,
         master_markdown: {
           case_id: caseId,
           user_id: userId,
-          version: (state.master_markdown?.version || 1) + 1,
+          version: nextVersionCandidate,
           markdown_content: reconstructedMarkdown,
           content_hash: computeContentHash(reconstructedMarkdown),
           last_updated_at: new Date().toISOString(),
           update_log: [
             {
-              version: (state.master_markdown?.version || 1) + 1,
+              version: nextVersionCandidate,
               timestamp: new Date().toISOString(),
               change_type: 'initial_creation',
               summary: 'Reconstrucción forzosa determinística desde la fuente de verdad (structured_state).',
@@ -1958,16 +2648,50 @@ app.post("/api/v1/cases/:id/master-memory/rebuild", authMiddleware, async (req: 
             ...(state.master_markdown?.update_log || [])
           ]
         }
-      },
-      reconstructedMarkdown
-    );
+      };
 
-    res.json({
-      success: persistRes.success,
-      version: persistRes.version,
-      reconstructed: true,
-      markdown_content: reconstructedMarkdown
-    });
+      const targetRev = hasClientRevision ? expectedRevision : Number(legalCase.state_revision ?? 0);
+      const { data: rpcData, error: rpcErr } = await supabaseAdmin.rpc('persist_case_state_update_v3', {
+        p_case_id: caseId,
+        p_user_id: userId,
+        p_expected_revision: targetRev,
+        p_structured_state: updatedState,
+        p_state_jurisdiction: null,
+        p_city_jurisdiction: null,
+        p_victim_name: null,
+        p_target_status: null,
+        p_closed_at: null,
+        p_master_markdown: reconstructedMarkdown
+      });
+
+      if (!rpcErr && rpcData) {
+        return res.json({
+          success: true,
+          version: rpcData.version,
+          stateRevision: Number(rpcData.state_revision ?? targetRev + 1),
+          reconstructed: true,
+          markdown_content: reconstructedMarkdown
+        });
+      }
+
+      if (isMissingSqlV3Error(rpcErr)) {
+        return res.status(503).json({
+          error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql).",
+          code: "DB_MIGRATION_V3_REQUIRED",
+          migrationRequired: true
+        });
+      }
+
+      if (isRevisionConflictError(rpcErr)) {
+        if (attempt + 1 < maxAttempts) continue;
+        return res.status(409).json({
+          error: "El expediente fue modificado concurrentemente durante la reconstrucción.",
+          code: "REVISION_CONFLICT"
+        });
+      }
+
+      throw rpcErr;
+    }
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -1979,15 +2703,10 @@ app.get("/api/v1/cases/:id/messages", authMiddleware, async (req: any, res) => {
     const caseId = req.params.id;
     const userId = req.user.id;
 
-    const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || config.supabaseUrl;
-    const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || '';
-
-    if (!supabaseUrl || !serviceRoleKey) {
+    const supabaseAdmin = await getSupabaseAdminClient();
+    if (!supabaseAdmin) {
       return res.status(500).json({ error: "Configuración de Supabase no disponible." });
     }
-
-    const { createClient } = await import("@supabase/supabase-js");
-    const supabaseAdmin = createClient(supabaseUrl, serviceRoleKey);
 
     // Validación estricta de propiedad (FASE 5): Usuario A no puede leer mensajes de Usuario B
     const { data: legalCase, error: caseErr } = await supabaseAdmin
@@ -2009,11 +2728,18 @@ app.get("/api/v1/cases/:id/messages", authMiddleware, async (req: any, res) => {
 
     const { data: messages, error: msgErr } = await supabaseAdmin
       .from('case_messages')
-      .select('id, role, content, sources, created_at')
+      .select('id, role, content, sources, turn_id, created_at')
       .eq('case_id', caseId)
       .order('created_at', { ascending: true });
 
     if (msgErr) {
+      if (isMissingSqlV3Error(msgErr)) {
+        return res.status(503).json({
+          error: "Se requiere aplicar la migración Supabase V3 (supabase-09-security-sync-v3.sql).",
+          code: "DB_MIGRATION_V3_REQUIRED",
+          migrationRequired: true
+        });
+      }
       return res.status(500).json({ error: `Error al consultar mensajes: ${msgErr.message}` });
     }
 

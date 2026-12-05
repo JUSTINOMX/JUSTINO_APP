@@ -762,14 +762,14 @@ IDENTIDAD Y PARTICIPANTES DEL CASO
 ${participants.length > 0 ? participants.map(p => `  * ${p.name} (Rol: ${p.role}${p.relationship ? `, Vínculo: ${p.relationship}` : ''})`).join('\n') : '  * Aún no hay terceros individualizados en el expediente.'}
 ${st?.matter_classification?.primary_matter === 'laboral' ? `
 DETALLES LABORALES REGISTRADOS:
-- Empleador / Razón social: ${st?.labor_details?.employer_name || 'Comercializadora del Norte'}
-- Domicilio fuente laboral: ${st?.labor_details?.workplace_address || 'Saltillo, Coahuila'}
-- Antigüedad: ${st?.labor_details?.seniority_approx || '3.5 años'}
-- Contrato individual: ${st?.labor_details?.contract_status || 'DESCONOCIDO (la trabajadora declara no recordar si firmó documentos; conforme al art. 26 LFT la omisión es imputable al patrón)'}
-- Modificación de turnos: ${st?.labor_details?.schedule_modified || 'Asignación de turnos en sábado'}
-- Modo de despido: ${st?.labor_details?.termination_mode || 'Despido verbal sin entrega de aviso escrito de rescisión'}
-- Término de prescripción: 2 meses (60 días naturales) conforme al Art. 518 LFT
-- Instancia prejudicial obligatoria: Centro de Conciliación Laboral (CFCRL / Centro Local, Art. 684-B LFT)
+- Empleador / Razón social: ${st?.labor_details?.employer_name || 'Pendiente de identificar'}
+- Domicilio fuente laboral: ${st?.labor_details?.workplace_address || (stateName ? `${cityName ? `${cityName}, ` : ''}${stateName} (por precisar domicilio exacto)` : 'Pendiente de precisar')}
+- Antigüedad: ${st?.labor_details?.seniority_approx || 'Pendiente de precisar'}
+- Contrato individual: ${st?.labor_details?.contract_status || 'DESCONOCIDO (si el trabajador declara no recordar o desconocer si firmó contrato, conforme al art. 26 LFT la omisión es imputable al patrón)'}
+- Modificación de turnos: ${st?.labor_details?.schedule_modified || 'Pendiente de precisar'}
+- Modo de despido: ${st?.labor_details?.termination_mode || 'Pendiente de precisar'}
+- Término de prescripción: 2 meses computados de fecha a fecha según los días del calendario conforme a los Arts. 518 y 522 LFT
+- Instancia prejudicial obligatoria: Centro de Conciliación Laboral (Local o CFCRL según Art. 527 LFT, Art. 684-B LFT, salvo excepciones del Art. 685-Ter LFT)
 ` : ''}
 `;
 

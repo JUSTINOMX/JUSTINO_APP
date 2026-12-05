@@ -15,6 +15,7 @@ interface DashboardProps {
   vaultFiles: VaultFile[];
   caseStatus?: CaseStatus;
   currentCaseId?: string | null;
+  caseJurisdiction?: { state?: string | null; city?: string | null } | null;
   onCloseCase?: () => Promise<void> | void;
   onNewCase?: () => Promise<void> | void;
   onNewMessage: (msg: Message) => void;
@@ -28,6 +29,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   vaultFiles, 
   caseStatus: propCaseStatus,
   currentCaseId,
+  caseJurisdiction,
   onCloseCase,
   onNewCase,
   onNewMessage, 
@@ -202,6 +204,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
               messages={messages} 
               caseStatus={caseStatus}
               caseId={currentCaseId || undefined}
+              caseJurisdiction={caseJurisdiction}
               onNewMessage={onNewMessage} 
               onAddFile={onAddFile} 
             />

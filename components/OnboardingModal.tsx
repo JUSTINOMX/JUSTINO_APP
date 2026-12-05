@@ -180,64 +180,65 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete, on
     try {
       let registeredUser: User | null = null;
 
-      // Call server API directly (has service_role key to bypass client RLS & iframe lock issues)
+      const stripeSessionId = urlParams?.get('session_id') || undefined;
+
+      // Call server API directly (has service_role key & verifies Stripe payment if applicable)
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 6000);
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
 
-      try {
-        const regRes = await fetch('/api/v1/auth/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            username: cleanUsername,
-            preferred_name: cleanPreferredName,
-            password: targetPassword,
-            payment_email: targetPaymentEmail
-          }),
-          signal: controller.signal
-        });
-        clearTimeout(timeoutId);
+      const regRes = await fetch('/api/v1/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: cleanUsername,
+          preferred_name: cleanPreferredName,
+          password: targetPassword,
+          payment_email: targetPaymentEmail,
+          stripe_session_id: stripeSessionId
+        }),
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
 
-        if (regRes.ok) {
-          const regJson = await regRes.json();
-          if (regJson.user) {
-            registeredUser = {
-              id: regJson.user.id || ('user_' + cleanUsername),
-              email: regJson.user.email || targetPaymentEmail || authEmail,
-              username: regJson.user.username || cleanUsername,
-              preferredName: regJson.user.preferredName || cleanPreferredName
-            };
-          }
+      const regJson = await regRes.json().catch(() => ({}));
 
-          if (regJson.session?.access_token && typeof localStorage !== 'undefined') {
-            localStorage.setItem('justino_access_token', regJson.session.access_token);
-          }
-
-          if (supabase && regJson.session) {
-            try {
-              const setSessionPromise = supabase.auth.setSession({
-                access_token: regJson.session.access_token,
-                refresh_token: regJson.session.refresh_token
-              });
-              const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 2000));
-              await Promise.race([setSessionPromise, timeoutPromise]);
-            } catch (setErr) {
-              console.warn("Client setSession notice on register:", setErr);
-            }
-          }
-        }
-      } catch (backendErr) {
-        clearTimeout(timeoutId);
-        console.warn("Backend register fetch warning (fallback active):", backendErr);
+      if (!regRes.ok) {
+        setErrorMessage(regJson.error || 'No fue posible registrar el usuario. Verifica tus datos.');
+        setIsRegistering(false);
+        return;
       }
 
-      // Guaranteed user object
-      const finalUser: User = registeredUser || {
-        id: 'user_' + cleanUsername,
-        email: targetPaymentEmail || authEmail,
-        username: cleanUsername,
-        preferredName: cleanPreferredName
-      };
+      if (regJson.user) {
+        registeredUser = {
+          id: regJson.user.id,
+          email: regJson.user.email || targetPaymentEmail || authEmail,
+          username: regJson.user.username || cleanUsername,
+          preferredName: regJson.user.preferredName || cleanPreferredName
+        };
+      }
+
+      if (regJson.session?.access_token && typeof localStorage !== 'undefined') {
+        localStorage.setItem('justino_access_token', regJson.session.access_token);
+      }
+
+      if (supabase && regJson.session) {
+        try {
+          const setSessionPromise = supabase.auth.setSession({
+            access_token: regJson.session.access_token,
+            refresh_token: regJson.session.refresh_token
+          });
+          const timeoutPromise = new Promise((resolve) => setTimeout(resolve, 2000));
+          await Promise.race([setSessionPromise, timeoutPromise]);
+        } catch (setErr) {
+          console.warn("Client setSession notice on register:", setErr);
+        }
+      }
+
+      if (!registeredUser?.id) {
+        setErrorMessage('No se pudo validar tu cuenta en el servidor. Intenta de nuevo.');
+        setIsRegistering(false);
+        return;
+      }
 
       // If session was not established via register API, attempt client sign-in with timeout
       if (supabase && !localStorage.getItem('justino_access_token')) {
@@ -246,7 +247,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete, on
             email: authEmail,
             password: targetPassword
           });
-          const timeoutPromise = new Promise<{ data: any; error: any }>((resolve) => 
+          const timeoutPromise = new Promise<{ data: any; error: any }>((resolve) =>
             setTimeout(() => resolve({ data: null, error: new Error("TIMEOUT") }), 2500)
           );
           const { data: supaAuthData } = await Promise.race([signInPromise, timeoutPromise]);
@@ -264,21 +265,11 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({ onComplete, on
       }
 
       setIsRegistering(false);
-      // Immediately open the case conversation in Dashboard
-      onComplete(finalUser);
+      onComplete(registeredUser);
     } catch (err: any) {
       console.error("Auth Register Exception:", err);
-      const fallbackUser: User = {
-        id: 'user_' + cleanUsername,
-        email: targetPaymentEmail || authEmail,
-        username: cleanUsername,
-        preferredName: cleanPreferredName
-      };
-      if (typeof window !== 'undefined' && window.location.search) {
-        window.history.replaceState({}, document.title, window.location.pathname);
-      }
       setIsRegistering(false);
-      onComplete(fallbackUser);
+      setErrorMessage(err?.message || 'Error de conexión al registrar tu usuario. Por favor intenta de nuevo.');
     }
   };
 
